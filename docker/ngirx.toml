@@ -1,0 +1,11 @@
+# Default config baked into the Docker image. Mount your own file over
+# /etc/ngirx/ngirx.toml (see examples/docker-compose.yml).
+
+[server]
+listen = "0.0.0.0:8080"
+
+[log]
+format = "json"
+
+[[route]]
+root = "/var/www/html"

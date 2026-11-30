@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to NgirX are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
+[Semantic Versioning](https://semver.org/). Before 1.0, a minor version may
+change the config format; such changes are called out below.
+
+## [Unreleased]
+
+## [0.3.0]
+
+First public release.
+
+### Serving
+
+- HTTP/1.1 server with keep-alive, header read timeout and graceful shutdown
+  on SIGTERM / Ctrl-C.
+- HTTPS with rustls (TLS 1.2 / 1.3) on a second listener, several
+  certificates chosen by SNI (exact, `*.example.com` or default).
+- HTTP/2 over TLS via ALPN, with a per-connection stream limit.
+- Automatic certificates via ACME (Let's Encrypt or another CA) with the
+  HTTP-01 challenge, renewed in the background without a restart.
+- Static files with index files, directory redirects, MIME types,
+  `Last-Modified` / `If-Modified-Since`, `HEAD`, and path traversal and
+  symlink escape protection.
+- gzip and brotli response compression for text-like content (off by
+  default).
+
+### Proxying
+
+- Routing by host (exact or wildcard) and path prefix, longest match wins.
+- Reverse proxy to HTTP/1.1 upstreams with connection pooling,
+  `X-Forwarded-*` headers, prefix stripping, `Host` preservation and
+  per-route timeouts.
+- Load balancing across several upstreams (`round_robin`, `least_conn`,
+  `ip_hash`), passive failure detection, one retry for bodyless safe
+  requests, and optional active health checks.
+- WebSocket and other HTTP/1.1 `Upgrade` proxying.
+- Per-route rate limiting by client IP (token bucket, `429` with
+  `Retry-After`), with bounded memory.
+
+### Operations
+
+- Strict TOML config: unknown keys and conflicting options are errors.
+  `ngirx check` validates a config and loads its certificates.
+- Hot reload on SIGHUP: routes, compression and certificates are swapped
+  without dropping connections; a broken config is rejected and the running
+  one stays.
+- Prometheus metrics on a separate listener.
+- Structured access logs as text or JSON.
+- Release binaries for Linux (static, x86_64 and aarch64) and macOS, and a
+  multi-arch Docker image on GHCR.
+
+[Unreleased]: https://github.com/lqviet45/ngirx/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/lqviet45/ngirx/releases/tag/v0.3.0

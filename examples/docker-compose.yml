@@ -1,0 +1,32 @@
+# NgirX in front of an app, with automatic HTTPS.
+#
+#   docker compose -f examples/docker-compose.yml up -d
+#   docker compose -f examples/docker-compose.yml kill -s HUP ngirx   # reload config
+#
+# Before starting: point example.com at this server, edit the domains and
+# email in examples/docker-ngirx.toml, and keep `letsencrypt-staging` until
+# a test certificate comes through.
+
+services:
+  ngirx:
+    image: ghcr.io/lqviet45/ngirx:latest
+    restart: unless-stopped
+    ports:
+      - "80:8080"     # HTTP, also used by the CA for HTTP-01 challenges
+      - "443:8443"    # HTTPS
+    volumes:
+      - ./docker-ngirx.toml:/etc/ngirx/ngirx.toml:ro
+      - ngirx-data:/var/lib/ngirx     # ACME account and certificates
+      # - ./site:/var/www/html:ro     # static files, if you serve any
+    depends_on:
+      - app
+
+  # Any HTTP app. NgirX reaches it by its service name.
+  app:
+    image: traefik/whoami:v1.10
+    restart: unless-stopped
+    expose:
+      - "80"
+
+volumes:
+  ngirx-data:

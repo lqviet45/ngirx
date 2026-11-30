@@ -1,7 +1,7 @@
 //! Automatic certificates via ACME (RFC 8555) with the HTTP-01 challenge.
 //!
 //! For each `acme = true` certificate, [`run`] keeps `fullchain.pem` and
-//! `privkey.pem` in `cache_dir/<first domain>/` valid: it orders a new
+//! `privkey.pem` in `cache_dir/<CA>/<first domain>/` valid: it orders a new
 //! certificate when the files are missing or when less than a third of the
 //! certificate's lifetime is left (the renewal point Let's Encrypt
 //! recommends, which also works for short-lived certificates). Challenge
@@ -163,7 +163,7 @@ pub async fn run(
 }
 
 async fn load_or_create_account(acme: &AcmeConfig) -> Result<Account, AcmeError> {
-    let path = acme.cache_dir.join(ACCOUNT_FILE);
+    let path = acme.ca_dir().join(ACCOUNT_FILE);
     if let Ok(text) = std::fs::read_to_string(&path) {
         let creds: AccountCredentials = serde_json::from_str(&text)
             .map_err(|e| AcmeError::Other(format!("{}: {e}", path.display())))?;

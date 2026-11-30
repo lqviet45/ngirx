@@ -184,10 +184,31 @@ impl AcmeConfig {
         }
     }
 
+    /// Directory holding the account and certificates for this ACME
+    /// directory: `cache_dir/<directory>/`, where `<directory>` is
+    /// `letsencrypt`, `letsencrypt-staging`, or the URL's host and path.
+    /// Keeping CAs apart means switching from staging to production starts
+    /// with a fresh account and certificates instead of reusing staging ones.
+    pub fn ca_dir(&self) -> PathBuf {
+        let name = match self.directory.as_str() {
+            "letsencrypt" | "letsencrypt-staging" => self.directory.clone(),
+            url => {
+                let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+                rest.trim_end_matches('/')
+                    .chars()
+                    .map(
+                        |c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' },
+                    )
+                    .collect()
+            }
+        };
+        self.cache_dir.join(name)
+    }
+
     /// Directory holding the files for the certificate whose first domain
     /// is `first_domain`.
     pub fn cert_dir(&self, first_domain: &str) -> PathBuf {
-        self.cache_dir.join(first_domain.trim().to_ascii_lowercase())
+        self.ca_dir().join(first_domain.trim().to_ascii_lowercase())
     }
 }
 
@@ -1018,7 +1039,10 @@ mod tests {
         let t = cfg.tls.unwrap();
         let a = t.acme.unwrap();
         assert_eq!(a.directory_url(), "https://acme-v02.api.letsencrypt.org/directory");
-        assert_eq!(a.cert_dir("Example.com"), PathBuf::from("/tmp/acme/example.com"));
+        assert_eq!(a.cert_dir("Example.com"), PathBuf::from("/tmp/acme/letsencrypt/example.com"));
+        let other =
+            AcmeConfig { directory: "https://ca.internal:9000/acme/dir/".into(), ..a.clone() };
+        assert_eq!(other.ca_dir(), PathBuf::from("/tmp/acme/ca.internal_9000_acme_dir"));
         assert!(t.certs[0].acme && t.certs[0].cert.is_none());
 
         assert!(route_error(&tls("", "domains = [\"a.test\"]\nacme = true"))
