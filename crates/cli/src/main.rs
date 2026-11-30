@@ -67,9 +67,11 @@ fn run(config: Config, path: PathBuf) -> anyhow::Result<()> {
     rt.block_on(async move {
         let server = ngirx_core::Server::bind(&config).await?;
         let tls_listen = server.tls_local_addr().transpose()?;
+        let metrics_listen = server.metrics_local_addr().transpose()?;
         tracing::info!(
             listen = %server.local_addr()?,
             tls_listen = ?tls_listen,
+            metrics_listen = ?metrics_listen,
             http2 = config.tls.as_ref().is_some_and(|t| t.http2),
             routes = config.routes.len(),
             version = env!("CARGO_PKG_VERSION"),
@@ -111,9 +113,13 @@ fn spawn_reload_on_sighup(reloader: ngirx_core::server::Reloader, path: PathBuf)
     tokio::spawn(async move {
         while hup.recv().await.is_some() {
             tracing::info!(path = %path.display(), "SIGHUP received, reloading config");
-            let result = Config::from_file(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|cfg| reloader.reload(&cfg).map(|()| cfg).map_err(|e| e.to_string()));
+            let result = match Config::from_file(&path) {
+                Ok(cfg) => reloader.reload(&cfg).map(|()| cfg).map_err(|e| e.to_string()),
+                Err(e) => {
+                    reloader.reload_failed();
+                    Err(e.to_string())
+                }
+            };
             match result {
                 Ok(cfg) => tracing::info!(
                     routes = cfg.routes.len(),

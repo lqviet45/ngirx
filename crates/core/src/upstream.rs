@@ -35,6 +35,8 @@ pub struct Target {
     down_until_ms: AtomicU64,
     /// Set by the active health check.
     check_down: AtomicBool,
+    requests: AtomicU64,
+    failures: AtomicU64,
 }
 
 impl Target {
@@ -45,6 +47,8 @@ impl Target {
             fails: AtomicU32::new(0),
             down_until_ms: AtomicU64::new(0),
             check_down: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
         }
     }
 
@@ -56,6 +60,16 @@ impl Target {
     /// Requests in flight on this upstream.
     pub fn active(&self) -> usize {
         self.active.load(Ordering::Relaxed)
+    }
+
+    /// Requests sent to this upstream so far.
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    /// Connect errors and timeouts so far.
+    pub fn failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
     }
 }
 
@@ -143,6 +157,7 @@ impl UpstreamPool {
         };
         let target = &self.targets[index];
         target.active.fetch_add(1, Ordering::Relaxed);
+        target.requests.fetch_add(1, Ordering::Relaxed);
         Pick { target }
     }
 
@@ -159,6 +174,7 @@ impl UpstreamPool {
         let at = self.targets.iter().position(|t| std::ptr::eq(t, avoid)).unwrap_or(0);
         let target = &self.targets[(at + 1) % self.targets.len()];
         target.active.fetch_add(1, Ordering::Relaxed);
+        target.requests.fetch_add(1, Ordering::Relaxed);
         Pick { target }
     }
 
@@ -169,6 +185,7 @@ impl UpstreamPool {
             target.fails.store(0, Ordering::Relaxed);
             return;
         }
+        target.failures.fetch_add(1, Ordering::Relaxed);
         if self.max_fails == 0 || self.targets.len() == 1 {
             return;
         }

@@ -3,6 +3,7 @@
 
 pub mod body;
 pub mod compress;
+pub mod metrics;
 pub mod proxy;
 pub mod ratelimit;
 pub mod router;

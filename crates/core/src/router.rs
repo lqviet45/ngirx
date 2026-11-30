@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use ngirx_config::{Config, ConfigError, HealthCheckConfig, RouteAction};
 
+use crate::metrics::{Metrics, RouteMetrics};
 use crate::ratelimit::RateLimiter;
 use crate::upstream::UpstreamPool;
 
@@ -69,6 +70,8 @@ pub struct Route {
     pub pool: Option<Arc<UpstreamPool>>,
     /// Per-client rate limiter, when `[route.rate_limit]` is set.
     pub limiter: Option<Arc<RateLimiter>>,
+    /// Metrics for this route, once attached with [`Router::attach_metrics`].
+    pub metrics: Option<Arc<RouteMetrics>>,
 }
 
 impl Route {
@@ -128,6 +131,7 @@ impl Router {
                 action,
                 pool,
                 limiter: rc.rate_limit.as_ref().map(|rl| Arc::new(RateLimiter::new(rl))),
+                metrics: None,
             };
             match groups.iter_mut().find(|(h, _)| *h == host) {
                 Some((_, routes)) => {
@@ -147,6 +151,21 @@ impl Router {
             routes.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
         }
         Ok(Self { groups })
+    }
+
+    /// All routes, most specific first.
+    pub fn routes(&self) -> impl Iterator<Item = &Route> {
+        self.groups.iter().flat_map(|(_, routes)| routes.iter())
+    }
+
+    /// Connects every route to its counters in `metrics` (by label, so the
+    /// series continue across reloads).
+    pub fn attach_metrics(&mut self, metrics: &Metrics) {
+        for (_, routes) in &mut self.groups {
+            for route in routes {
+                route.metrics = Some(metrics.route(&route.label()));
+            }
+        }
     }
 
     /// Every upstream pool together with its route's health check settings.

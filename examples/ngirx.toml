@@ -18,6 +18,11 @@ format = "text"
 # One structured event per request on the `ngirx::access` target.
 access_log = true
 
+# Prometheus metrics on a private port (no authentication: keep it on loopback).
+[metrics]
+listen = "127.0.0.1:9090"
+path = "/metrics"
+
 # Response compression for text-like content (HTML, CSS, JS, JSON, SVG...).
 [compression]
 enabled = true

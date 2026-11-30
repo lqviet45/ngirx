@@ -61,6 +61,9 @@ pub struct Config {
     /// Response compression (gzip / brotli). Off by default.
     #[serde(default)]
     pub compression: CompressionConfig,
+    /// Prometheus metrics endpoint. Off by default.
+    #[serde(default)]
+    pub metrics: Option<MetricsConfig>,
     /// Optional TLS (HTTPS) listener. When absent only plain HTTP is served.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
@@ -231,6 +234,27 @@ fn default_h2_streams() -> u32 {
 
 fn default_handshake_timeout() -> u64 {
     10
+}
+
+/// `[metrics]`: a separate listener serving Prometheus text format.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// Address for the metrics listener. Keep it private (loopback or an
+    /// internal interface); it has no authentication.
+    #[serde(default = "default_metrics_listen")]
+    pub listen: SocketAddr,
+    /// Path of the metrics endpoint. Default `/metrics`.
+    #[serde(default = "default_metrics_path")]
+    pub path: String,
+}
+
+fn default_metrics_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 9090))
+}
+
+fn default_metrics_path() -> String {
+    "/metrics".to_owned()
 }
 
 /// On-the-fly response compression.
@@ -704,6 +728,23 @@ impl Config {
             tls.validate(self.server.listen)?;
         }
         self.compression.validate()?;
+        if let Some(m) = &self.metrics {
+            if !m.path.starts_with('/') {
+                return Err(ConfigError::Invalid(format!(
+                    "metrics.path {:?} must start with '/'",
+                    m.path
+                )));
+            }
+            let taken = m.listen.port() != 0
+                && (m.listen == self.server.listen
+                    || self.tls.as_ref().is_some_and(|t| t.listen == m.listen));
+            if taken {
+                return Err(ConfigError::Invalid(format!(
+                    "metrics.listen {} is already used by another listener",
+                    m.listen
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -852,6 +893,20 @@ mod tests {
         assert!(route_error(&rl("requests_per_second = 0")).contains("greater than 0"));
         assert!(route_error(&rl("requests_per_second = 1\nburst = 0")).contains("at least 1"));
         assert!(route_error(&rl("burst = 3")).contains("requests_per_second"));
+    }
+
+    #[test]
+    fn parses_metrics() {
+        let base = "[[route]]\nroot = \".\"\n";
+        assert!(Config::from_toml(base).unwrap().metrics.is_none());
+        let m = Config::from_toml(&format!("{base}[metrics]\n")).unwrap().metrics.unwrap();
+        assert_eq!(m.listen, default_metrics_listen());
+        assert_eq!(m.path, "/metrics");
+        assert!(route_error(&format!("{base}[metrics]\npath = \"m\"\n")).contains("start with"));
+        assert!(route_error(&format!(
+            "[server]\nlisten = \"127.0.0.1:9100\"\n{base}[metrics]\nlisten = \"127.0.0.1:9100\"\n"
+        ))
+        .contains("already used"));
     }
 
     #[test]
