@@ -15,6 +15,15 @@
 //! [[route]]
 //! path = "/"
 //! root = "/var/www/html"
+//!
+//! # Optional HTTPS listener with SNI.
+//! [tls]
+//! listen = "0.0.0.0:8443"
+//!
+//! [[tls.cert]]
+//! domains = ["example.com", "*.example.com"]
+//! cert = "/etc/ngirx/example.com/fullchain.pem"
+//! key = "/etc/ngirx/example.com/privkey.pem"
 //! ```
 
 use std::net::SocketAddr;
@@ -49,6 +58,9 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub log: LogConfig,
+    /// Optional TLS (HTTPS) listener. When absent only plain HTTP is served.
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
     /// Routes are matched by host first, then by the longest path prefix.
     #[serde(default, rename = "route")]
     pub routes: Vec<RouteConfig>,
@@ -103,6 +115,119 @@ fn default_shutdown_timeout() -> u64 {
 
 fn default_header_read_timeout() -> u64 {
     30
+}
+
+/// HTTPS listener settings.
+///
+/// The TLS listener runs next to the plain HTTP one (`server.listen`) and
+/// uses the same routes. The certificate is picked per connection from the
+/// SNI name the client sends; clients that send no name, or a name that no
+/// certificate covers, get the default certificate.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// Socket address for HTTPS, e.g. `0.0.0.0:443`.
+    pub listen: SocketAddr,
+    /// Offer HTTP/2 via ALPN (`h2`, falling back to `http/1.1`). Default `true`.
+    #[serde(default = "default_true")]
+    pub http2: bool,
+    /// Maximum concurrent HTTP/2 streams per connection. Lower values cap
+    /// per-connection memory. Default 100.
+    #[serde(default = "default_h2_streams")]
+    pub http2_max_concurrent_streams: u32,
+    /// Maximum time for the TLS handshake, in seconds. Default 10.
+    #[serde(default = "default_handshake_timeout")]
+    pub handshake_timeout_secs: u64,
+    /// Certificates, one table per certificate/key pair.
+    #[serde(default, rename = "cert")]
+    pub certs: Vec<CertConfig>,
+}
+
+impl TlsConfig {
+    pub fn handshake_timeout(&self) -> Duration {
+        Duration::from_secs(self.handshake_timeout_secs)
+    }
+
+    /// Index of the certificate served when SNI does not match any domain:
+    /// the one marked `default = true`, otherwise the first one.
+    pub fn default_cert_index(&self) -> usize {
+        self.certs.iter().position(|c| c.default).unwrap_or(0)
+    }
+
+    fn validate(&self, plain_listen: SocketAddr) -> Result<(), ConfigError> {
+        let err = |m: String| Err(ConfigError::Invalid(format!("tls: {m}")));
+        if self.listen == plain_listen && self.listen.port() != 0 {
+            return err(format!("tls.listen {} is the same as server.listen", self.listen));
+        }
+        if self.certs.is_empty() {
+            return err("at least one [[tls.cert]] table is required".into());
+        }
+        if self.handshake_timeout_secs == 0 {
+            return err("handshake_timeout_secs must be greater than 0".into());
+        }
+        if self.http2_max_concurrent_streams == 0 {
+            return err("http2_max_concurrent_streams must be greater than 0".into());
+        }
+        if self.certs.iter().filter(|c| c.default).count() > 1 {
+            return err("only one [[tls.cert]] may set `default = true`".into());
+        }
+        let mut seen = std::collections::HashMap::new();
+        for (i, cert) in self.certs.iter().enumerate() {
+            if cert.domains.is_empty() {
+                return err(format!("cert #{i}: `domains` must list at least one name"));
+            }
+            for domain in &cert.domains {
+                let name = domain.trim().to_ascii_lowercase();
+                if !is_valid_cert_domain(&name) {
+                    return err(format!(
+                        "cert #{i}: {domain:?} is not a valid domain (wildcards are only \
+                         supported as a leading '*.')"
+                    ));
+                }
+                if let Some(prev) = seen.insert(name, i) {
+                    return err(format!(
+                        "cert #{i}: domain {domain:?} is also listed in cert #{prev}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One certificate chain and private key, and the names it serves.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertConfig {
+    /// SNI names this certificate answers for: exact names (`example.com`)
+    /// or a leading wildcard (`*.example.com`, one label deep).
+    pub domains: Vec<String>,
+    /// PEM file with the certificate chain, leaf first (e.g. `fullchain.pem`).
+    pub cert: PathBuf,
+    /// PEM file with the private key (PKCS#8, PKCS#1 or SEC1).
+    pub key: PathBuf,
+    /// Serve this certificate when the client's SNI matches no domain.
+    #[serde(default)]
+    pub default: bool,
+}
+
+fn is_valid_cert_domain(name: &str) -> bool {
+    let rest = name.strip_prefix("*.").unwrap_or(name);
+    !rest.is_empty()
+        && rest.len() <= 253
+        && rest.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn default_h2_streams() -> u32 {
+    100
+}
+
+fn default_handshake_timeout() -> u64 {
+    10
 }
 
 /// Logging settings.
@@ -295,6 +420,9 @@ impl Config {
         for (i, route) in self.routes.iter().enumerate() {
             route.action(i)?;
         }
+        if let Some(tls) = &self.tls {
+            tls.validate(self.server.listen)?;
+        }
         Ok(())
     }
 }
@@ -381,6 +509,62 @@ mod tests {
             route_error("[[route]]\nroot = \"/x\"\nindex = \"../etc\"").contains("plain file name")
         );
         assert!(route_error("[[route]]\nproxy = \"http://a\"\nbogus = 1").contains("unknown field"));
+    }
+
+    #[test]
+    fn parses_tls_section() {
+        let cfg = Config::from_toml(
+            r#"
+            [tls]
+            listen = "0.0.0.0:8443"
+
+            [[tls.cert]]
+            domains = ["a.test", "*.a.test"]
+            cert = "a.pem"
+            key = "a.key"
+
+            [[tls.cert]]
+            domains = ["b.test"]
+            cert = "b.pem"
+            key = "b.key"
+            default = true
+
+            [[route]]
+            root = "."
+            "#,
+        )
+        .unwrap();
+        let tls = cfg.tls.unwrap();
+        assert!(tls.http2);
+        assert_eq!(tls.http2_max_concurrent_streams, 100);
+        assert_eq!(tls.handshake_timeout(), Duration::from_secs(10));
+        assert_eq!(tls.certs.len(), 2);
+        assert_eq!(tls.default_cert_index(), 1);
+        assert!(Config::from_toml("[[route]]\nroot = \".\"").unwrap().tls.is_none());
+    }
+
+    #[test]
+    fn rejects_bad_tls() {
+        let base = "[[route]]\nroot = \".\"\n[tls]\nlisten = \"127.0.0.1:8443\"\n";
+        let cert =
+            |extra: &str| format!("{base}[[tls.cert]]\ncert = \"c\"\nkey = \"k\"\n{extra}\n");
+        assert!(route_error(base).contains("at least one [[tls.cert]]"));
+        assert!(route_error(&cert("domains = []")).contains("at least one name"));
+        assert!(route_error(&cert("domains = [\"a*.test\"]")).contains("not a valid domain"));
+        assert!(route_error(&cert("domains = [\"a b\"]")).contains("not a valid domain"));
+        let dup = format!(
+            "{}[[tls.cert]]\ndomains = [\"A.test\"]\ncert = \"c\"\nkey = \"k\"\n",
+            cert("domains = [\"a.test\"]")
+        );
+        assert!(route_error(&dup).contains("also listed"));
+        let two_defaults = format!(
+            "{}[[tls.cert]]\ndomains = [\"b.test\"]\ncert = \"c\"\nkey = \"k\"\ndefault = true\n",
+            cert("domains = [\"a.test\"]\ndefault = true")
+        );
+        assert!(route_error(&two_defaults).contains("only one"));
+        let same_port =
+            "[server]\nlisten = \"127.0.0.1:8443\"\n".to_owned() + &cert("domains = [\"a.test\"]");
+        assert!(route_error(&same_port).contains("same as server.listen"));
     }
 
     #[test]
