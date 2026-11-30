@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/config", "crates/tls"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lqviet45/ngirx"
+homepage = "https://github.com/lqviet45/ngirx"
+authors = ["The NgirX Contributors"]
+keywords = ["proxy", "reverse-proxy", "web-server", "http", "nginx"]
+categories = ["network-programming", "web-programming::http-server"]
+
+[workspace.dependencies]
+ngirx-config = { path = "crates/config", version = "0.1.0" }
+ngirx-core = { path = "crates/core", version = "0.1.0" }
+ngirx-tls = { path = "crates/tls", version = "0.1.0" }
+
+anyhow = "1"
+bytes = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+httpdate = "1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "client-legacy", "http1"] }
+mime_guess = "2"
+percent-encoding = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "signal", "time", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
