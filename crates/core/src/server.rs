@@ -3,31 +3,94 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use http::header::{self, HeaderValue};
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::graceful::{GracefulShutdown, Watcher};
-use ngirx_config::{Config, ConfigError, RouteAction};
+use ngirx_config::{CompressionConfig, Config, ConfigError, RouteAction};
 use ngirx_tls::TlsError;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::body::{self, Body};
+use crate::compress;
 use crate::proxy::{Peer, Proxy};
 use crate::router::{normalize_host, Router};
 use crate::SERVER_HEADER;
 
-/// Shared, read-only state for every connection.
+/// The part of the config that can change on reload. Each request loads the
+/// current value once, so a reload never mixes old and new routes inside one
+/// request, and keep-alive connections pick up new routes immediately.
 struct State {
     router: Router,
-    proxy: Proxy,
     access_log: bool,
+    compression: CompressionConfig,
+}
+
+impl State {
+    fn new(config: &Config) -> Result<Self, ConfigError> {
+        Ok(Self {
+            router: Router::new(config)?,
+            access_log: config.log.access_log,
+            compression: config.compression.clone(),
+        })
+    }
+}
+
+/// TLS settings that can change on reload (certificates, ALPN, timeout).
+struct TlsState {
+    acceptor: TlsAcceptor,
+    handshake_timeout: Duration,
+}
+
+impl TlsState {
+    fn new(tls: &ngirx_config::TlsConfig) -> Result<Self, TlsError> {
+        Ok(Self {
+            acceptor: TlsAcceptor::from(ngirx_tls::server_config(tls)?),
+            handshake_timeout: tls.handshake_timeout(),
+        })
+    }
+}
+
+/// Settings fixed for the life of the process; changing them needs a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fixed {
+    listen: SocketAddr,
+    tls_listen: Option<SocketAddr>,
+    header_read_timeout: Duration,
+    shutdown_timeout: Duration,
+    http2_max_concurrent_streams: u32,
+}
+
+impl Fixed {
+    fn new(config: &Config) -> Self {
+        Self {
+            listen: config.server.listen,
+            tls_listen: config.tls.as_ref().map(|t| t.listen),
+            header_read_timeout: config.server.header_read_timeout(),
+            shutdown_timeout: config.server.shutdown_timeout(),
+            http2_max_concurrent_streams: config
+                .tls
+                .as_ref()
+                .map_or(100, |t| t.http2_max_concurrent_streams),
+        }
+    }
+}
+
+struct Shared {
+    state: ArcSwap<State>,
+    tls: ArcSwapOption<TlsState>,
+    proxy: Proxy,
+    fixed: Fixed,
 }
 
 /// How the client reached us; used for `X-Forwarded-Proto`.
@@ -46,22 +109,13 @@ impl Scheme {
     }
 }
 
-/// The optional HTTPS listener.
-struct TlsListener {
-    listener: TcpListener,
-    acceptor: TlsAcceptor,
-    handshake_timeout: Duration,
-    http2_max_concurrent_streams: u32,
-}
-
 /// A bound NgirX server. Create it with [`Server::bind`], then call
-/// [`Server::serve`].
+/// [`Server::serve`]. Use [`Server::reloader`] to apply a new config while
+/// it runs.
 pub struct Server {
     listener: TcpListener,
-    tls: Option<TlsListener>,
-    state: Arc<State>,
-    header_read_timeout: Duration,
-    shutdown_timeout: Duration,
+    tls_listener: Option<TcpListener>,
+    shared: Arc<Shared>,
 }
 
 #[derive(Debug)]
@@ -91,6 +145,76 @@ impl std::error::Error for BindError {
     }
 }
 
+/// Why a reload was refused. The running config stays in place.
+#[derive(Debug)]
+pub enum ReloadError {
+    Config(ConfigError),
+    Tls(TlsError),
+    /// A setting that is only read at startup changed.
+    NeedsRestart(String),
+}
+
+impl std::fmt::Display for ReloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(e) => write!(f, "invalid config: {e}"),
+            Self::Tls(e) => write!(f, "invalid TLS setup: {e}"),
+            Self::NeedsRestart(what) => write!(f, "{what} cannot change on reload; restart ngirx"),
+        }
+    }
+}
+
+impl std::error::Error for ReloadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(e) => Some(e),
+            Self::Tls(e) => Some(e),
+            Self::NeedsRestart(_) => None,
+        }
+    }
+}
+
+/// Applies new configs to a running [`Server`]. Cheap to clone.
+#[derive(Clone)]
+pub struct Reloader {
+    shared: Arc<Shared>,
+}
+
+impl Reloader {
+    /// Validates `config`, loads its certificates and swaps it in atomically.
+    ///
+    /// Routes, compression, the access log switch, TLS certificates, ALPN
+    /// (`tls.http2`) and the handshake timeout are reloaded. Listen
+    /// addresses, timeouts read at startup, worker threads, logging and
+    /// `http2_max_concurrent_streams` need a restart; changing the addresses
+    /// or whether TLS is enabled is refused, the others are kept as they were.
+    ///
+    /// New requests (also on existing keep-alive connections) see the new
+    /// routes; requests already in flight finish with the old ones.
+    pub fn reload(&self, config: &Config) -> Result<(), ReloadError> {
+        let fixed = &self.shared.fixed;
+        if config.server.listen != fixed.listen {
+            return Err(ReloadError::NeedsRestart("server.listen".into()));
+        }
+        let tls_listen = config.tls.as_ref().map(|t| t.listen);
+        if tls_listen != fixed.tls_listen {
+            return Err(ReloadError::NeedsRestart("tls.listen (or enabling/disabling TLS)".into()));
+        }
+        let state = State::new(config).map_err(ReloadError::Config)?;
+        let tls = match &config.tls {
+            Some(tls) => Some(Arc::new(TlsState::new(tls).map_err(ReloadError::Tls)?)),
+            None => None,
+        };
+        let new_fixed = Fixed::new(config);
+        if new_fixed != *fixed {
+            tracing::warn!("some changed settings (timeouts, http2_max_concurrent_streams) only apply after a restart");
+        }
+        self.shared.state.store(Arc::new(state));
+        self.shared.tls.store(tls);
+        Ok(())
+    }
+}
+
 /// Upper bound on the HTTP/2 header block a client may send. Keeps a single
 /// connection from pinning lots of memory with huge headers.
 const H2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
@@ -99,38 +223,27 @@ impl Server {
     /// Builds the routing table, loads TLS certificates (if configured) and
     /// binds the listeners.
     pub async fn bind(config: &Config) -> Result<Self, BindError> {
-        let router = Router::new(config).map_err(BindError::Config)?;
-        let tls_setup = match &config.tls {
-            Some(tls) => Some((tls, ngirx_tls::server_config(tls).map_err(BindError::Tls)?)),
+        let state = State::new(config).map_err(BindError::Config)?;
+        let tls = match &config.tls {
+            Some(tls) => Some(Arc::new(TlsState::new(tls).map_err(BindError::Tls)?)),
             None => None,
         };
+        let fixed = Fixed::new(config);
 
-        let addr = config.server.listen;
-        let listener = TcpListener::bind(addr).await.map_err(|e| BindError::Io(addr, e))?;
-        let tls = match tls_setup {
-            Some((tls, server_config)) => {
-                let listener = TcpListener::bind(tls.listen)
-                    .await
-                    .map_err(|e| BindError::Io(tls.listen, e))?;
-                Some(TlsListener {
-                    listener,
-                    acceptor: TlsAcceptor::from(server_config),
-                    handshake_timeout: tls.handshake_timeout(),
-                    http2_max_concurrent_streams: tls.http2_max_concurrent_streams,
-                })
-            }
+        let listener = bind_listener(fixed.listen).map_err(|e| BindError::Io(fixed.listen, e))?;
+        let tls_listener = match fixed.tls_listen {
+            Some(addr) => Some(bind_listener(addr).map_err(|e| BindError::Io(addr, e))?),
             None => None,
         };
         Ok(Self {
             listener,
-            tls,
-            state: Arc::new(State {
-                router,
+            tls_listener,
+            shared: Arc::new(Shared {
+                state: ArcSwap::from_pointee(state),
+                tls: ArcSwapOption::new(tls),
                 proxy: Proxy::new(),
-                access_log: config.log.access_log,
+                fixed,
             }),
-            header_read_timeout: config.server.header_read_timeout(),
-            shutdown_timeout: config.server.shutdown_timeout(),
         })
     }
 
@@ -141,25 +254,32 @@ impl Server {
 
     /// Address of the HTTPS listener, if TLS is configured.
     pub fn tls_local_addr(&self) -> Option<std::io::Result<SocketAddr>> {
-        self.tls.as_ref().map(|t| t.listener.local_addr())
+        self.tls_listener.as_ref().map(TcpListener::local_addr)
+    }
+
+    /// A handle for applying new configs while the server runs.
+    pub fn reloader(&self) -> Reloader {
+        Reloader { shared: self.shared.clone() }
     }
 
     /// Accepts connections until `shutdown` resolves, then waits up to
     /// `server.shutdown_timeout_secs` for in-flight requests.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) {
-        let graceful = GracefulShutdown::new();
+        let fixed = &self.shared.fixed;
+        // Every connection task is tracked; on shutdown the token asks each
+        // one to finish its in-flight requests and close.
+        let tasks = TaskTracker::new();
+        let stop = CancellationToken::new();
         let mut h1 = http1::Builder::new();
-        h1.timer(TokioTimer::new()).header_read_timeout(self.header_read_timeout).keep_alive(true);
+        h1.timer(TokioTimer::new()).header_read_timeout(fixed.header_read_timeout).keep_alive(true);
         let h1 = Arc::new(h1);
 
         let mut h2 = http2::Builder::new(TokioExecutor::new());
         h2.timer(TokioTimer::new())
             .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
+            .max_concurrent_streams(fixed.http2_max_concurrent_streams)
             .keep_alive_interval(Some(Duration::from_secs(60)))
             .keep_alive_timeout(Duration::from_secs(20));
-        if let Some(tls) = &self.tls {
-            h2.max_concurrent_streams(tls.http2_max_concurrent_streams);
-        }
         let h2 = Arc::new(h2);
 
         tokio::pin!(shutdown);
@@ -167,27 +287,27 @@ impl Server {
             tokio::select! {
                 res = self.listener.accept() => {
                     let Some((stream, remote)) = accepted(res).await else { continue };
-                    let state = self.state.clone();
-                    let svc = service_fn(move |req| handle(state.clone(), req, remote, Scheme::Http));
-                    let conn = graceful.watch(h1.serve_connection(TokioIo::new(stream), svc));
-                    tokio::spawn(async move {
-                        if let Err(e) = conn.await {
+                    let shared = self.shared.clone();
+                    let svc = service_fn(move |req| handle(shared.clone(), req, remote, Scheme::Http));
+                    let conn = h1.serve_connection(TokioIo::new(stream), svc).with_upgrades();
+                    let stop = stop.clone();
+                    tasks.spawn(async move {
+                        if let Err(e) = drive(conn, stop, |c| c.graceful_shutdown()).await {
                             tracing::debug!(%remote, error = %e, "connection closed with error");
                         }
                     });
                 }
-                res = accept_opt(self.tls.as_ref().map(|t| &t.listener)) => {
+                res = accept_opt(self.tls_listener.as_ref()) => {
                     let Some((stream, remote)) = accepted(res).await else { continue };
-                    let Some(tls) = &self.tls else { continue };
-                    tokio::spawn(serve_tls(
+                    let Some(tls) = self.shared.tls.load_full() else { continue };
+                    tasks.spawn(serve_tls(
                         stream,
                         remote,
-                        tls.acceptor.clone(),
-                        tls.handshake_timeout,
-                        self.state.clone(),
+                        tls,
+                        self.shared.clone(),
                         h1.clone(),
                         h2.clone(),
-                        graceful.watcher(),
+                        stop.clone(),
                     ));
                 }
                 () = &mut shutdown => break,
@@ -195,15 +315,31 @@ impl Server {
         }
 
         tracing::info!("shutting down, waiting for open connections");
+        let shutdown_timeout = fixed.shutdown_timeout;
         drop(self.listener);
-        drop(self.tls);
+        drop(self.tls_listener);
+        stop.cancel();
+        tasks.close();
         tokio::select! {
-            () = graceful.shutdown() => tracing::info!("all connections closed"),
-            () = tokio::time::sleep(self.shutdown_timeout) => {
-                tracing::warn!(timeout = ?self.shutdown_timeout, "shutdown timed out, dropping connections");
+            () = tasks.wait() => tracing::info!("all connections closed"),
+            () = tokio::time::sleep(shutdown_timeout) => {
+                tracing::warn!(timeout = ?shutdown_timeout, "shutdown timed out, dropping connections");
             }
         }
     }
+}
+
+/// Pending-connection queue length passed to `listen(2)`. The kernel caps it
+/// at `net.core.somaxconn`. Tokio's default (1024) overflows under bursts of
+/// thousands of new connections.
+const LISTEN_BACKLOG: u32 = 4096;
+
+fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(LISTEN_BACKLOG)
 }
 
 /// Accepts on `listener`, or never resolves when there is none.
@@ -232,20 +368,39 @@ async fn accepted(
     }
 }
 
+/// Drives a connection; when `stop` fires, asks it to shut down gracefully
+/// (finish in-flight requests, refuse new ones) and waits for it to end.
+async fn drive<C: Future>(
+    conn: C,
+    stop: CancellationToken,
+    graceful_shutdown: impl FnOnce(Pin<&mut C>),
+) -> C::Output {
+    tokio::pin!(conn);
+    tokio::select! {
+        out = conn.as_mut() => return out,
+        () = stop.cancelled() => {}
+    }
+    graceful_shutdown(conn.as_mut());
+    conn.await
+}
+
 /// Runs the TLS handshake, then serves HTTP/2 or HTTP/1.1 depending on the
 /// protocol negotiated via ALPN.
-#[allow(clippy::too_many_arguments)]
 async fn serve_tls(
     stream: TcpStream,
     remote: SocketAddr,
-    acceptor: TlsAcceptor,
-    handshake_timeout: Duration,
-    state: Arc<State>,
+    tls: Arc<TlsState>,
+    shared: Arc<Shared>,
     h1: Arc<http1::Builder>,
     h2: Arc<http2::Builder<TokioExecutor>>,
-    watcher: Watcher,
+    stop: CancellationToken,
 ) {
-    let stream = match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
+    let accept = tls.acceptor.accept(stream);
+    let handshake = tokio::select! {
+        res = tokio::time::timeout(tls.handshake_timeout, accept) => res,
+        () = stop.cancelled() => return,
+    };
+    let stream = match handshake {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             tracing::debug!(%remote, error = %e, "TLS handshake failed");
@@ -256,13 +411,14 @@ async fn serve_tls(
             return;
         }
     };
+    drop(tls);
     let is_h2 = stream.get_ref().1.alpn_protocol() == Some(ngirx_tls::ALPN_H2);
-    let svc = service_fn(move |req| handle(state.clone(), req, remote, Scheme::Https));
+    let svc = service_fn(move |req| handle(shared.clone(), req, remote, Scheme::Https));
     let io = TokioIo::new(stream);
     let result = if is_h2 {
-        watcher.watch(h2.serve_connection(io, svc)).await
+        drive(h2.serve_connection(io, svc), stop, |c| c.graceful_shutdown()).await
     } else {
-        watcher.watch(h1.serve_connection(io, svc)).await
+        drive(h1.serve_connection(io, svc).with_upgrades(), stop, |c| c.graceful_shutdown()).await
     };
     if let Err(e) = result {
         tracing::debug!(%remote, error = %e, "connection closed with error");
@@ -270,14 +426,16 @@ async fn serve_tls(
 }
 
 async fn handle(
-    state: Arc<State>,
+    shared: Arc<Shared>,
     req: Request<Incoming>,
     remote: SocketAddr,
     scheme: Scheme,
 ) -> Result<Response<Body>, Infallible> {
     let start = Instant::now();
+    let state = shared.state.load_full();
     let method = req.method().clone();
     let version = req.version();
+    let encoding = compress::negotiate(req.headers(), &state.compression);
     let path = req.uri().path().to_owned();
     let raw_host = req
         .uri()
@@ -298,7 +456,7 @@ async fn handle(
     let mut route_label = String::from("-");
     let mut upstream_label = String::from("-");
 
-    let mut res = match state.router.find(&host, &path) {
+    let res = match state.router.find(&host, &path) {
         None => body::status_response(StatusCode::NOT_FOUND),
         Some(route) => {
             route_label = route.label();
@@ -306,7 +464,7 @@ async fn handle(
             match &route.action {
                 RouteAction::Proxy { upstream, preserve_host, timeout } => {
                     upstream_label = upstream.to_string();
-                    match state
+                    match shared
                         .proxy
                         .forward(
                             req,
@@ -341,6 +499,7 @@ async fn handle(
         }
     };
 
+    let mut res = compress::apply(res, &method, encoding, &state.compression);
     res.headers_mut().entry(header::SERVER).or_insert(HeaderValue::from_static(SERVER_HEADER));
 
     if state.access_log {
