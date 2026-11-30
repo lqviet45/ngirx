@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "ngirx"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "ngirx-config"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "http",
  "serde",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "ngirx-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-compression",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "ngirx-tls"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "instant-acme",
  "ngirx-config",

@@ -133,7 +133,7 @@ async fn placeholder_challenges_and_pickup() {
 
     // Certificate files appearing in the cache are used after a reload.
     let issued = rcgen::generate_simple_self_signed(vec!["auto.test".to_owned()]).unwrap();
-    let dir = cache.path().join("auto.test");
+    let dir = cache.path().join("127.0.0.1_1_directory").join("auto.test");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("privkey.pem"), issued.signing_key.serialize_pem()).unwrap();
     std::fs::write(dir.join("fullchain.pem"), issued.cert.pem()).unwrap();

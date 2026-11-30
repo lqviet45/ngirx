@@ -1,0 +1,361 @@
+# Configuration reference
+
+NgirX is configured with one TOML file, passed with `--config` (or
+`NGIRX_CONFIG`, default `ngirx.toml`). The file is validated strictly:
+unknown keys, wrong types and conflicting options are errors, reported with
+the route they belong to. `ngirx check` runs the same validation and also
+loads every certificate.
+
+A complete, commented example is in
+[`examples/ngirx.toml`](../examples/ngirx.toml).
+
+- [Sections](#sections)
+- [`[server]`](#server)
+- [`[log]`](#log)
+- [`[[route]]`](#route)
+  - [Route matching](#route-matching)
+  - [Proxy routes](#proxy-routes)
+  - [Load balancing](#load-balancing)
+  - [Rate limiting](#rate-limiting)
+  - [Static routes](#static-routes)
+  - [WebSocket](#websocket)
+- [`[compression]`](#compression)
+- [`[metrics]`](#metrics)
+- [`[tls]`](#tls)
+- [What a reload changes](#what-a-reload-changes)
+
+## Sections
+
+| Section | Required | Purpose |
+|---|---|---|
+| `[server]` | no | Plain HTTP listener, worker threads, timeouts |
+| `[log]` | no | Log level, format, access log |
+| `[[route]]` | yes, at least one | Where requests go |
+| `[compression]` | no | gzip / brotli responses |
+| `[metrics]` | no | Prometheus endpoint on its own listener |
+| `[tls]` | no | HTTPS listener, certificates, ACME |
+
+Durations are whole seconds and their keys end in `_secs`.
+
+## `[server]`
+
+```toml
+[server]
+listen = "0.0.0.0:8080"
+workers = 2
+shutdown_timeout_secs = 30
+header_read_timeout_secs = 30
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `listen` | `"0.0.0.0:8080"` | Address and port of the plain HTTP listener. Use `"[::]:80"` for IPv6 (dual-stack where the OS allows it). |
+| `workers` | `0` | Worker threads. `0` means one per CPU core. On a small VPS, 1 or 2 is plenty. |
+| `shutdown_timeout_secs` | `30` | On SIGTERM / Ctrl-C, how long to wait for requests in flight before exiting. |
+| `header_read_timeout_secs` | `30` | Time a client has to send the request headers. Protects against slow clients holding connections. |
+
+## `[log]`
+
+```toml
+[log]
+level = "info"
+format = "json"
+access_log = true
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `level` | `"info"` | A [`tracing` filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html): `info`, `debug`, or per target like `ngirx=debug,info`. The `RUST_LOG` environment variable wins when set. |
+| `format` | `"text"` | `text` (one readable line per event) or `json` (one object per line, for Loki, Vector, Elasticsearch...). |
+| `access_log` | `true` | One event per request on the `ngirx::access` target. |
+
+Access log fields: `remote`, `method`, `proto` (`HTTP/1.1` or `HTTP/2.0`),
+`scheme` (`http` or `https`), `host`, `path`, `status`, `bytes` (from
+`Content-Length` when known), `latency_us` (time until the response head is
+ready), `route`, `upstream`, `user_agent`.
+
+To keep access logs out of the main log, filter by target, for example
+`level = "info,ngirx::access=off"`.
+
+## `[[route]]`
+
+Each `[[route]]` table is one route. A route either **proxies** (`proxy` or
+`upstreams`) or **serves files** (`root`), never both.
+
+| Key | Applies to | Default | Description |
+|---|---|---|---|
+| `host` | all | any host | Exact host (`example.com`) or wildcard (`*.example.com`). Omit or `"*"` for any host. |
+| `path` | all | `"/"` | Path prefix, matched on whole segments. |
+| `strip_prefix` | all | `false` | Remove `path` from the request path before forwarding or looking up the file. |
+| `rate_limit` | all | none | Per-client limit, see [Rate limiting](#rate-limiting). |
+| `proxy` | proxy | | One upstream base URL, `http://host:port[/base/path]`. |
+| `upstreams` | proxy | | Several upstream base URLs, instead of `proxy`. |
+| `balance` | proxy | `"round_robin"` | `round_robin`, `least_conn` or `ip_hash`. |
+| `max_fails` | proxy | `3` | Connect errors or timeouts in a row before an upstream is skipped. `0` disables this. |
+| `fail_timeout_secs` | proxy | `10` | How long a failed upstream is skipped. |
+| `health_check` | proxy | none | Active health checks, see [Load balancing](#load-balancing). |
+| `preserve_host` | proxy | `false` | Send the client's `Host` header instead of the upstream's. |
+| `timeout_secs` | proxy | `60` | Time to wait for the upstream's response head. |
+| `root` | static | | Directory to serve. |
+| `index` | static | `"index.html"` | File served for a directory. |
+
+### Route matching
+
+1. The most specific **host** that matches wins: an exact name first, then
+   wildcards (longest suffix first), then routes without `host`.
+   `*.example.com` matches `a.example.com` and `a.b.example.com`, but not
+   `example.com` itself.
+2. Within that host, the **longest path prefix** wins. `/api` matches
+   `/api` and `/api/users`, but not `/apix`.
+3. There is no fallback to a less specific host: if `app.example.com` has
+   routes but none matches the path, the answer is `404`.
+
+Two routes with the same host and path are an error.
+
+### Proxy routes
+
+```toml
+[[route]]
+path = "/api"
+proxy = "http://127.0.0.1:3000/v1"
+strip_prefix = true      # /api/users -> http://127.0.0.1:3000/v1/users
+timeout_secs = 30
+```
+
+- The upstream URL must be `http://`. A path in it (`/v1`) is put in front
+  of the forwarded path. Host names are resolved with the system resolver,
+  so Docker service names work.
+- NgirX adds `X-Forwarded-For` (appending to an existing one),
+  `X-Forwarded-Proto` and `X-Forwarded-Host`, and removes hop-by-hop
+  headers (`Connection`, `Keep-Alive`, `TE`, `Transfer-Encoding`,
+  `Upgrade`, and any header named in `Connection`).
+- Upstream connections are pooled and reused.
+- Upstreams are reached over HTTP/1.1, also for clients on HTTP/2.
+- A connection failure gives `502 Bad Gateway`; no response head within
+  `timeout_secs` gives `504 Gateway Timeout`.
+
+### Load balancing
+
+```toml
+[[route]]
+host = "api.example.com"
+upstreams = ["http://10.0.0.11:3000", "http://10.0.0.12:3000", "http://10.0.0.13:3000"]
+balance = "least_conn"
+max_fails = 3
+fail_timeout_secs = 10
+
+[route.health_check]
+path = "/healthz"
+interval_secs = 10
+timeout_secs = 2
+unhealthy_threshold = 2
+healthy_threshold = 1
+```
+
+Policies:
+
+- `round_robin` takes turns.
+- `least_conn` picks the upstream with the fewest requests waiting for a
+  response head.
+- `ip_hash` keeps a client IP on the same upstream while it is up, and
+  moves it to another one while it is down.
+
+Failure handling:
+
+- **Passive checks** are always on: `max_fails` connect errors or timeouts
+  in a row take an upstream out of rotation for `fail_timeout_secs`. HTTP
+  error statuses (500, 503...) do not count; the upstream answered.
+- **Retry**: when an upstream cannot be connected to, a `GET`, `HEAD` or
+  `OPTIONS` request without a body is sent once to another upstream.
+  Other requests are never replayed, because repeating them may not be
+  safe.
+- **Active checks** (`[route.health_check]`) send `GET <path>` to every
+  upstream on their own schedule. A 2xx or 3xx answer is healthy. An
+  upstream that fails `unhealthy_threshold` checks in a row gets no traffic
+  until it passes `healthy_threshold` checks in a row.
+- If every upstream is down, requests are still spread over all of them
+  rather than refused outright.
+- Health state starts fresh (everything up) after a config reload.
+
+| `health_check` key | Default | Description |
+|---|---|---|
+| `path` | required | Path to request, e.g. `/healthz` |
+| `interval_secs` | `10` | Time between checks |
+| `timeout_secs` | `2` | Time to wait for an answer |
+| `unhealthy_threshold` | `2` | Failed checks in a row before an upstream is down |
+| `healthy_threshold` | `1` | Passed checks in a row before it is up again |
+
+### Rate limiting
+
+```toml
+[[route]]
+path = "/login"
+proxy = "http://127.0.0.1:3000"
+
+[route.rate_limit]
+requests_per_second = 1
+burst = 5
+max_clients = 100000
+```
+
+| `rate_limit` key | Default | Description |
+|---|---|---|
+| `requests_per_second` | required | Sustained rate per client. Fractions are allowed (`0.5` = one every 2 seconds). |
+| `burst` | 2 x rate, at least 1 | Requests a client may send at once. |
+| `max_clients` | `100000` | Clients tracked for this route; bounds memory. |
+
+Each client gets a token bucket per route: up to `burst` requests at once,
+refilled at `requests_per_second`. A request without a token gets
+`429 Too Many Requests` with a `Retry-After` header, and never reaches the
+upstream or the disk.
+
+Clients are identified by the TCP peer address. IPv6 addresses are grouped
+by /64, since one client usually owns a whole /64. When `max_clients` is
+reached, idle clients (whose bucket is full again) are forgotten first,
+then the least recently seen. Buckets start fresh after a config reload.
+
+> Behind a CDN or another proxy, every request comes from that proxy's
+> addresses and they share one bucket. Trusting `X-Forwarded-For` from
+> known proxies is planned.
+
+### Static routes
+
+```toml
+[[route]]
+host = "example.com"
+root = "/var/www/example.com"
+index = "index.html"
+```
+
+- `GET` and `HEAD` only; other methods get `405`.
+- A directory request serves its `index` file. A directory requested
+  without a trailing slash is redirected to the same path with one.
+- `Content-Type` comes from the file extension. `Last-Modified` is sent and
+  `If-Modified-Since` answered with `304`.
+- Paths with `..`, encoded separators or NUL bytes are refused, and
+  symbolic links that point outside `root` are not followed.
+- Files are streamed; small files are read in one go.
+
+### WebSocket
+
+Proxy routes pass HTTP/1.1 `Upgrade` requests (WebSocket, or anything else
+using `Connection: upgrade`) to the upstream on a dedicated connection.
+After the upstream answers `101 Switching Protocols`, bytes are copied both
+ways until either side closes. Nothing to configure:
+
+```toml
+[[route]]
+path = "/ws"
+proxy = "http://127.0.0.1:3000"
+```
+
+`timeout_secs` applies to the upgrade handshake only, not to the open
+connection. Over HTTP/2, browsers open a separate HTTP/1.1 connection for
+WebSockets (NgirX does not offer RFC 8441 extended CONNECT).
+
+## `[compression]`
+
+```toml
+[compression]
+enabled = true
+gzip = true
+brotli = true
+min_length = 1024
+gzip_level = 5
+brotli_quality = 4
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Turn compression on. |
+| `gzip` | `true` | Offer gzip. |
+| `brotli` | `true` | Offer brotli; preferred when the client accepts both. |
+| `min_length` | `1024` | Skip responses smaller than this, when their length is known. |
+| `gzip_level` | `5` | 1 (fast) to 9 (small). |
+| `brotli_quality` | `4` | 0 to 11. High values cost a lot of CPU. |
+
+Applies to static files and proxied responses whose `Content-Type` is
+text-like (HTML, CSS, JS, JSON, XML, SVG, plain text, wasm, fonts), when
+the client sends a matching `Accept-Encoding` and the response is not
+already encoded. Compressible responses get `Vary: Accept-Encoding`, and
+strong `ETag`s become weak on compressed responses. Compression streams in
+8 KiB chunks with a 256 KiB brotli window, so memory per response stays
+small for large files too. `HEAD`, `204`, `206`, `304` and
+`Cache-Control: no-transform` responses are left alone.
+
+## `[metrics]`
+
+```toml
+[metrics]
+listen = "127.0.0.1:9090"
+path = "/metrics"
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `listen` | `"127.0.0.1:9090"` | Address of the metrics listener. It has no authentication: keep it on loopback or a private network. |
+| `path` | `"/metrics"` | Path of the endpoint. |
+
+Without a `[metrics]` section there is no metrics listener. The list of
+metrics is in [Operations](operations.md#metrics).
+
+## `[tls]`
+
+```toml
+[tls]
+listen = "0.0.0.0:443"
+http2 = true
+http2_max_concurrent_streams = 100
+handshake_timeout_secs = 10
+
+[tls.acme]                 # only for automatic certificates
+agree_tos = true
+email = "admin@example.com"
+
+[[tls.cert]]
+domains = ["example.com", "www.example.com"]
+acme = true
+default = true
+
+[[tls.cert]]
+domains = ["*.apps.example.com"]
+cert = "/etc/ngirx/apps/fullchain.pem"
+key = "/etc/ngirx/apps/privkey.pem"
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `listen` | required | Address of the HTTPS listener. |
+| `http2` | `true` | Offer HTTP/2 via ALPN. |
+| `http2_max_concurrent_streams` | `100` | Parallel requests per HTTP/2 connection. Lower means less memory per client. |
+| `handshake_timeout_secs` | `10` | Close connections that do not finish the TLS handshake in time. |
+
+| `[[tls.cert]]` key | Default | Description |
+|---|---|---|
+| `domains` | required | Names this certificate is used for: exact or `*.suffix`. A name may appear in one certificate only. |
+| `cert` | | PEM certificate chain, leaf first. Required unless `acme = true`. |
+| `key` | | PEM private key (PKCS#8, PKCS#1 or SEC1). Required unless `acme = true`. |
+| `acme` | `false` | Obtain and renew this certificate automatically. |
+| `default` | `false` | Use for clients whose SNI name matches nothing (at most one). The first certificate is the default otherwise. |
+
+| `[tls.acme]` key | Default | Description |
+|---|---|---|
+| `agree_tos` | required, must be `true` | Accept the CA's terms of service. |
+| `email` | none | Contact address for expiry and policy mails. Recommended. |
+| `directory` | `"letsencrypt"` | `letsencrypt`, `letsencrypt-staging`, or the directory URL of another ACME CA. |
+| `cache_dir` | `"/var/lib/ngirx/acme"` | Account key and issued certificates. Must be writable and kept across restarts. |
+
+How certificates are chosen and how ACME works is described in
+[HTTPS and certificates](tls.md).
+
+## What a reload changes
+
+`SIGHUP` re-reads the file (see [Operations](operations.md#reloading-the-config)).
+
+| Applied on reload | Needs a restart |
+|---|---|
+| `[[route]]` (all keys) | `server.listen`, `tls.listen`, `metrics.listen`, adding or removing `[tls]` / `[metrics]` (a reload that changes these is refused) |
+| `[compression]` | `server.workers`, `server.shutdown_timeout_secs`, `server.header_read_timeout_secs` |
+| `log.access_log` | `log.level`, `log.format` |
+| `[[tls.cert]]`, `[tls.acme]` | `tls.http2_max_concurrent_streams` |
+| `tls.http2`, `tls.handshake_timeout_secs` | |

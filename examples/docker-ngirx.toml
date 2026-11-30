@@ -1,0 +1,29 @@
+# Config for examples/docker-compose.yml. Inside the container NgirX runs as
+# a non-root user, so it listens on 8080 / 8443; Docker maps 80 / 443 to them.
+
+[server]
+listen = "0.0.0.0:8080"
+
+[log]
+format = "json"
+
+# Metrics stay inside the container network (scrape ngirx:9090).
+[metrics]
+listen = "0.0.0.0:9090"
+
+[tls]
+listen = "0.0.0.0:8443"
+
+[tls.acme]
+agree_tos = true
+email = "admin@example.com"
+directory = "letsencrypt-staging"   # switch to "letsencrypt" once it works
+cache_dir = "/var/lib/ngirx/acme"
+
+[[tls.cert]]
+domains = ["example.com", "www.example.com"]
+acme = true
+default = true
+
+[[route]]
+proxy = "http://app:80"

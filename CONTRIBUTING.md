@@ -36,7 +36,8 @@ Please:
   path handling or parsing need a test for the hostile case.
 - Keep resource use in mind: avoid per-request allocations and new
   dependencies unless they clearly pay for themselves.
-- Update `README.md` and `examples/ngirx.toml` when you add a config option.
+- Update `docs/configuration.md` and `examples/ngirx.toml` when you add a
+  config option, and add a line to `CHANGELOG.md` under "Unreleased".
 
 ## Commit messages
 
