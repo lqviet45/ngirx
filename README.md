@@ -43,6 +43,9 @@ port and serve a static site"*, where we want:
   `X-Forwarded-For` / `-Proto` / `-Host`, hop-by-hop header stripping,
   optional prefix stripping, `Host` preservation and per-route timeouts
   (502 / 504 on failure)
+- **Load balancing** across several upstreams (`round_robin`, `least_conn`,
+  `ip_hash`) with passive failure detection, one automatic retry for
+  bodyless `GET`/`HEAD`/`OPTIONS`, and optional active health checks *(v0.3)*
 - **Static files** with index files, directory redirects, MIME types,
   `Last-Modified` / `If-Modified-Since`, `HEAD`, and path traversal +
   symlink-escape protection
@@ -102,6 +105,40 @@ preserve_host = true
 root = "/var/www/html"
 index = "index.html"
 ```
+
+### Load balancing
+
+```toml
+[[route]]
+host = "api.example.com"
+upstreams = ["http://10.0.0.11:3000", "http://10.0.0.12:3000", "http://10.0.0.13:3000"]
+balance = "least_conn"        # round_robin (default) | least_conn | ip_hash
+max_fails = 3                 # connect errors / timeouts in a row ...
+fail_timeout_secs = 10        # ... take an upstream out for this long
+
+[route.health_check]          # optional
+path = "/healthz"             # 2xx or 3xx = healthy
+interval_secs = 10
+timeout_secs = 2
+unhealthy_threshold = 2       # failed checks in a row before "down"
+healthy_threshold = 1         # passed checks in a row before "up" again
+```
+
+- `round_robin` takes turns; `least_conn` picks the upstream with the fewest
+  requests waiting for a response head; `ip_hash` keeps a client IP on the
+  same upstream while it is up (and moves it while it is down).
+- **Passive checks** are always on: `max_fails` connect errors or timeouts
+  in a row take an upstream out of rotation for `fail_timeout_secs`. HTTP
+  error statuses (500, 503...) do not count.
+- **Retry**: when an upstream cannot be connected to, a `GET`, `HEAD` or
+  `OPTIONS` without a body is sent once to another upstream. Other requests
+  are never replayed, because they may not be safe to repeat.
+- **Active checks** (`[route.health_check]`) send `GET <path>` to every
+  upstream on their own schedule; an upstream that fails them gets no
+  traffic until it passes again.
+- If every upstream is down, requests are still spread over all of them
+  rather than failing outright.
+- Health state starts fresh (everything up) after a config reload.
 
 ### HTTPS and HTTP/2
 
@@ -165,7 +202,11 @@ key = "/etc/ngirx/apps/privkey.pem"
 |---|---|---|---|
 | `host` | all | any | Exact host or `*.suffix` |
 | `path` | all | `/` | Path prefix |
-| `proxy` | proxy | — | Upstream base URL (`http://` only in v0.1); a path like `/v1` is prepended |
+| `proxy` | proxy | — | Upstream base URL (`http://` only); a path like `/v1` is prepended |
+| `upstreams` | proxy | — | Several upstream base URLs, instead of `proxy` (see [Load balancing](#load-balancing)) |
+| `balance` | proxy | `round_robin` | `round_robin`, `least_conn` or `ip_hash` |
+| `max_fails` | proxy | `3` | Failed attempts in a row before an upstream is skipped (`0` = never) |
+| `fail_timeout_secs` | proxy | `10` | How long a failed upstream is skipped |
 | `strip_prefix` | all | `false` | Remove `path` before forwarding / file lookup |
 | `preserve_host` | proxy | `false` | Send the client's `Host` instead of the upstream's |
 | `timeout_secs` | proxy | `60` | Time to wait for the upstream response head |
@@ -263,7 +304,7 @@ Planned, roughly in priority order. Not built yet:
 - [x] Hot config reload (SIGHUP) without dropping connections *(v0.2)*
 - [x] WebSocket / `Upgrade` proxying *(v0.2)*
 - [x] Response compression: gzip, brotli *(v0.2)*; zstd later
-- [ ] Load balancing across multiple upstreams, health checks
+- [x] Load balancing across multiple upstreams, health checks *(v0.3)*
 - [ ] Rate limiting
 - [ ] Automatic certificates via ACME (Let's Encrypt)
 - [ ] Prometheus metrics endpoint

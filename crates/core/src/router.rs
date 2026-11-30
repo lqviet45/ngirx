@@ -10,7 +10,11 @@
 //! There is no fallback to a less specific host once one has matched, so a
 //! host's routes are fully isolated from each other.
 
-use ngirx_config::{Config, ConfigError, RouteAction};
+use std::sync::Arc;
+
+use ngirx_config::{Config, ConfigError, HealthCheckConfig, RouteAction};
+
+use crate::upstream::UpstreamPool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HostPattern {
@@ -60,6 +64,8 @@ pub struct Route {
     prefix: String,
     pub strip_prefix: bool,
     pub action: RouteAction,
+    /// Upstream pool, for proxy routes.
+    pub pool: Option<Arc<UpstreamPool>>,
 }
 
 impl Route {
@@ -107,8 +113,18 @@ impl Router {
             let action = rc.action(index)?;
             let host = HostPattern::parse(rc.host.as_deref());
             let prefix = rc.path.trim_end_matches('/').to_owned();
-            let route =
-                Route { index, host: host.clone(), prefix, strip_prefix: rc.strip_prefix, action };
+            let pool = match &action {
+                RouteAction::Proxy(p) => Some(Arc::new(UpstreamPool::new(p))),
+                RouteAction::Static { .. } => None,
+            };
+            let route = Route {
+                index,
+                host: host.clone(),
+                prefix,
+                strip_prefix: rc.strip_prefix,
+                action,
+                pool,
+            };
             match groups.iter_mut().find(|(h, _)| *h == host) {
                 Some((_, routes)) => {
                     if routes.iter().any(|r| r.prefix == route.prefix) {
@@ -127,6 +143,14 @@ impl Router {
             routes.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
         }
         Ok(Self { groups })
+    }
+
+    /// Every upstream pool together with its route's health check settings.
+    pub fn pools(&self) -> impl Iterator<Item = (&Arc<UpstreamPool>, Option<&HealthCheckConfig>)> {
+        self.groups.iter().flat_map(|(_, routes)| routes.iter()).filter_map(|r| {
+            let RouteAction::Proxy(p) = &r.action else { return None };
+            r.pool.as_ref().map(|pool| (pool, p.health_check.as_ref()))
+        })
     }
 
     /// Finds the route for a request. `host` must already be normalized

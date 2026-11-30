@@ -71,6 +71,18 @@ host = "app.example.com"
 proxy = "http://127.0.0.1:4000"
 preserve_host = true
 
+# Load balance a service over several instances, with health checks.
+[[route]]
+host = "api.example.com"
+upstreams = ["http://127.0.0.1:3001", "http://127.0.0.1:3002"]
+balance = "round_robin"
+max_fails = 3
+fail_timeout_secs = 10
+
+[route.health_check]
+path = "/healthz"
+interval_secs = 10
+
 # WebSocket backends need nothing special: Upgrade requests are proxied.
 [[route]]
 path = "/ws"

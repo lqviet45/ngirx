@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use http::header::{self, HeaderValue};
-use http::{Request, Response, StatusCode};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::Body as _;
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
@@ -23,8 +25,9 @@ use tokio_util::task::TaskTracker;
 
 use crate::body::{self, Body};
 use crate::compress;
-use crate::proxy::{Peer, Proxy};
+use crate::proxy::{Peer, Proxy, ProxyError};
 use crate::router::{normalize_host, Router};
+use crate::upstream;
 use crate::SERVER_HEADER;
 
 /// The part of the config that can change on reload. Each request loads the
@@ -34,15 +37,32 @@ struct State {
     router: Router,
     access_log: bool,
     compression: CompressionConfig,
+    /// Stops this state's health check tasks when it is replaced or dropped.
+    health_checks: CancellationToken,
 }
 
 impl State {
+    /// Must run inside the Tokio runtime: it starts the health check tasks.
     fn new(config: &Config) -> Result<Self, ConfigError> {
+        let router = Router::new(config)?;
+        let health_checks = CancellationToken::new();
+        for (pool, hc) in router.pools() {
+            if let Some(hc) = hc {
+                upstream::spawn_health_checks(pool.clone(), hc.clone(), health_checks.clone());
+            }
+        }
         Ok(Self {
-            router: Router::new(config)?,
+            router,
             access_log: config.log.access_log,
             compression: config.compression.clone(),
+            health_checks,
         })
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.health_checks.cancel();
     }
 }
 
@@ -425,6 +445,17 @@ async fn serve_tls(
     }
 }
 
+/// Errors that count against an upstream's health (not HTTP error statuses).
+fn is_upstream_failure<T>(result: &Result<T, ProxyError>) -> bool {
+    matches!(
+        result,
+        Err(ProxyError::Timeout
+            | ProxyError::Upstream(_)
+            | ProxyError::Connect(_)
+            | ProxyError::Http(_))
+    )
+}
+
 async fn handle(
     shared: Arc<Shared>,
     req: Request<Incoming>,
@@ -462,20 +493,59 @@ async fn handle(
             route_label = route.label();
             let rewritten = route.rewrite_path(&path).into_owned();
             match &route.action {
-                RouteAction::Proxy { upstream, preserve_host, timeout } => {
-                    upstream_label = upstream.to_string();
-                    match shared
+                RouteAction::Proxy(proxy) => {
+                    let pool = route.pool.as_ref().expect("proxy routes always have a pool");
+                    let peer = Peer { addr: remote, scheme };
+                    // Bodyless safe requests can be replayed on another
+                    // upstream when the first one cannot be reached.
+                    let replay = (pool.targets().len() > 1
+                        && matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+                        && req.body().is_end_stream()
+                        && !req.headers().contains_key(header::UPGRADE))
+                    .then(|| (req.uri().clone(), req.version(), req.headers().clone()));
+                    let req = req.map(|b| b.map_err(|e| Box::new(e) as body::BoxError).boxed());
+
+                    let pick = pool.pick(remote.ip());
+                    upstream_label = pick.target().uri.to_string();
+                    let mut result = shared
                         .proxy
                         .forward(
                             req,
-                            upstream,
+                            &pick.target().uri,
                             &rewritten,
-                            *preserve_host,
-                            *timeout,
-                            Peer { addr: remote, scheme },
+                            proxy.preserve_host,
+                            proxy.timeout,
+                            peer,
                         )
-                        .await
-                    {
+                        .await;
+                    pool.report(pick.target(), !is_upstream_failure(&result));
+
+                    if let (Err(e), Some((uri, version, headers))) = (&result, replay) {
+                        if e.is_connect() {
+                            let retry = pool.pick_other(remote.ip(), pick.target());
+                            tracing::debug!(upstream = %upstream_label, retry = %retry.target().uri, error = %e, "retrying on another upstream");
+                            let mut again = Request::new(body::empty());
+                            *again.method_mut() = method.clone();
+                            *again.uri_mut() = uri;
+                            *again.version_mut() = version;
+                            *again.headers_mut() = headers;
+                            upstream_label = retry.target().uri.to_string();
+                            result = shared
+                                .proxy
+                                .forward(
+                                    again,
+                                    &retry.target().uri,
+                                    &rewritten,
+                                    proxy.preserve_host,
+                                    proxy.timeout,
+                                    peer,
+                                )
+                                .await;
+                            pool.report(retry.target(), !is_upstream_failure(&result));
+                        }
+                    }
+                    drop(pick);
+                    match result {
                         Ok(res) => res,
                         Err(e) => {
                             tracing::warn!(%remote, route = %route_label, upstream = %upstream_label, error = %e, "proxy error");

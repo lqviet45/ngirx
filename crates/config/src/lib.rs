@@ -357,6 +357,23 @@ pub struct RouteConfig {
     /// Upstream base URL for reverse proxying, e.g. `http://127.0.0.1:3000`.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// Several upstream base URLs to load balance across (instead of `proxy`).
+    #[serde(default)]
+    pub upstreams: Option<Vec<String>>,
+    /// How to pick an upstream: `round_robin` (default), `least_conn` or
+    /// `ip_hash`.
+    #[serde(default)]
+    pub balance: Option<Balance>,
+    /// Consecutive failed attempts (connect errors / timeouts) after which an
+    /// upstream is taken out of rotation for `fail_timeout_secs`. Default 3.
+    #[serde(default)]
+    pub max_fails: Option<u32>,
+    /// Seconds a failed upstream stays out of rotation. Default 10.
+    #[serde(default)]
+    pub fail_timeout_secs: Option<u64>,
+    /// Active health checks against every upstream of this route.
+    #[serde(default)]
+    pub health_check: Option<HealthCheckConfig>,
     /// Directory to serve static files from.
     #[serde(default)]
     pub root: Option<PathBuf>,
@@ -378,11 +395,106 @@ fn default_path() -> String {
     "/".to_owned()
 }
 
+/// Load balancing policy for a route with several upstreams.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Balance {
+    /// Take turns, skipping upstreams that are down.
+    #[default]
+    RoundRobin,
+    /// Pick the upstream with the fewest requests in flight.
+    LeastConn,
+    /// Same client IP goes to the same upstream while it is up.
+    IpHash,
+}
+
+/// `[route.health_check]`: periodic `GET` against each upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheckConfig {
+    /// Path to request, e.g. `/healthz`. Any 2xx or 3xx answer is healthy.
+    pub path: String,
+    /// Seconds between checks. Default 10.
+    #[serde(default = "default_hc_interval")]
+    pub interval_secs: u64,
+    /// Seconds to wait for an answer. Default 2.
+    #[serde(default = "default_hc_timeout")]
+    pub timeout_secs: u64,
+    /// Failed checks in a row before an upstream is marked down. Default 2.
+    #[serde(default = "default_hc_unhealthy")]
+    pub unhealthy_threshold: u32,
+    /// Passed checks in a row before a down upstream is used again. Default 1.
+    #[serde(default = "default_hc_healthy")]
+    pub healthy_threshold: u32,
+}
+
+impl HealthCheckConfig {
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs(self.interval_secs)
+    }
+
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs)
+    }
+}
+
+fn default_hc_interval() -> u64 {
+    10
+}
+
+fn default_hc_timeout() -> u64 {
+    2
+}
+
+fn default_hc_unhealthy() -> u32 {
+    2
+}
+
+fn default_hc_healthy() -> u32 {
+    1
+}
+
+/// A validated proxy route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyAction {
+    /// At least one upstream base URL.
+    pub upstreams: Vec<Uri>,
+    pub balance: Balance,
+    pub preserve_host: bool,
+    pub timeout: Duration,
+    pub max_fails: u32,
+    pub fail_timeout: Duration,
+    pub health_check: Option<HealthCheckConfig>,
+}
+
 /// What a validated route does with a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteAction {
-    Proxy { upstream: Uri, preserve_host: bool, timeout: Duration },
+    Proxy(ProxyAction),
     Static { root: PathBuf, index: String },
+}
+
+/// Default for `max_fails`.
+pub const DEFAULT_MAX_FAILS: u32 = 3;
+/// Default for `fail_timeout_secs`.
+pub const DEFAULT_FAIL_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn parse_upstream(url: &str) -> Result<Uri, String> {
+    let upstream: Uri = url.parse().map_err(|e| format!("invalid proxy URL {url:?}: {e}"))?;
+    match upstream.scheme_str() {
+        Some("http") => {}
+        Some("https") => {
+            return Err("https upstreams are not supported yet (planned for a later release)".into())
+        }
+        _ => return Err(format!("proxy URL {url:?} must start with http://")),
+    }
+    if upstream.authority().is_none() {
+        return Err(format!("proxy URL {url:?} has no host"));
+    }
+    if upstream.query().is_some() {
+        return Err(format!("proxy URL {url:?} must not contain a query"));
+    }
+    Ok(upstream)
 }
 
 /// Default upstream timeout when a proxy route does not set one.
@@ -413,27 +525,35 @@ impl RouteConfig {
             }
         }
 
-        match (&self.proxy, &self.root) {
+        let proxy_list: Option<Vec<&str>> = match (&self.proxy, &self.upstreams) {
+            (Some(_), Some(_)) => {
+                return Err(err("set either `proxy` or `upstreams`, not both".into()))
+            }
+            (Some(p), None) => Some(vec![p.as_str()]),
+            (None, Some(list)) => {
+                if list.is_empty() {
+                    return Err(err("`upstreams` must list at least one URL".into()));
+                }
+                Some(list.iter().map(String::as_str).collect())
+            }
+            (None, None) => None,
+        };
+        let lb_options_set = self.balance.is_some()
+            || self.max_fails.is_some()
+            || self.fail_timeout_secs.is_some()
+            || self.health_check.is_some();
+
+        match (proxy_list, &self.root) {
             (Some(_), Some(_)) => Err(err("set either `proxy` or `root`, not both".into())),
-            (None, None) => Err(err("one of `proxy` or `root` is required".into())),
-            (Some(proxy), None) => {
-                let upstream: Uri =
-                    proxy.parse().map_err(|e| err(format!("invalid proxy URL {proxy:?}: {e}")))?;
-                match upstream.scheme_str() {
-                    Some("http") => {}
-                    Some("https") => {
-                        return Err(err(
-                            "https upstreams are not supported yet (planned for a later release)"
-                                .into(),
-                        ))
+            (None, None) => Err(err("one of `proxy`, `upstreams` or `root` is required".into())),
+            (Some(urls), None) => {
+                let mut upstreams = Vec::with_capacity(urls.len());
+                for url in urls {
+                    let uri = parse_upstream(url).map_err(err)?;
+                    if upstreams.contains(&uri) {
+                        return Err(err(format!("upstream {url:?} is listed twice")));
                     }
-                    _ => return Err(err(format!("proxy URL {proxy:?} must start with http://"))),
-                }
-                if upstream.authority().is_none() {
-                    return Err(err(format!("proxy URL {proxy:?} has no host")));
-                }
-                if upstream.query().is_some() {
-                    return Err(err(format!("proxy URL {proxy:?} must not contain a query")));
+                    upstreams.push(uri);
                 }
                 if self.index.is_some() {
                     return Err(err("`index` only applies to static (`root`) routes".into()));
@@ -443,13 +563,41 @@ impl RouteConfig {
                 if timeout.is_zero() {
                     return Err(err("timeout_secs must be greater than 0".into()));
                 }
-                Ok(RouteAction::Proxy { upstream, preserve_host: self.preserve_host, timeout })
+                let max_fails = self.max_fails.unwrap_or(DEFAULT_MAX_FAILS);
+                let fail_timeout =
+                    self.fail_timeout_secs.map(Duration::from_secs).unwrap_or(DEFAULT_FAIL_TIMEOUT);
+                if let Some(hc) = &self.health_check {
+                    if !hc.path.starts_with('/') {
+                        return Err(err(format!(
+                            "health_check.path {:?} must start with '/'",
+                            hc.path
+                        )));
+                    }
+                    if hc.interval_secs == 0 || hc.timeout_secs == 0 {
+                        return Err(err(
+                            "health_check interval_secs and timeout_secs must be greater than 0"
+                                .into(),
+                        ));
+                    }
+                    if hc.unhealthy_threshold == 0 || hc.healthy_threshold == 0 {
+                        return Err(err("health_check thresholds must be greater than 0".into()));
+                    }
+                }
+                Ok(RouteAction::Proxy(ProxyAction {
+                    upstreams,
+                    balance: self.balance.unwrap_or_default(),
+                    preserve_host: self.preserve_host,
+                    timeout,
+                    max_fails,
+                    fail_timeout,
+                    health_check: self.health_check.clone(),
+                }))
             }
             (None, Some(root)) => {
-                if self.preserve_host || self.timeout_secs.is_some() {
-                    return Err(err(
-                        "`preserve_host` and `timeout_secs` only apply to proxy routes".into(),
-                    ));
+                if self.preserve_host || self.timeout_secs.is_some() || lb_options_set {
+                    return Err(err("`preserve_host`, `timeout_secs`, `balance`, `max_fails`, \
+                         `fail_timeout_secs` and `health_check` only apply to proxy routes"
+                        .into()));
                 }
                 let index = self.index.clone().unwrap_or_else(|| "index.html".into());
                 if index.is_empty() || index.contains('/') || index.contains('\\') || index == ".."
@@ -519,10 +667,13 @@ mod tests {
         assert!(cfg.log.access_log);
         assert_eq!(cfg.routes[0].path, "/");
         match cfg.routes[0].action(0).unwrap() {
-            RouteAction::Proxy { upstream, timeout, preserve_host } => {
-                assert_eq!(upstream, "http://127.0.0.1:3000");
-                assert_eq!(timeout, DEFAULT_UPSTREAM_TIMEOUT);
-                assert!(!preserve_host);
+            RouteAction::Proxy(p) => {
+                assert_eq!(p.upstreams, vec![Uri::from_static("http://127.0.0.1:3000")]);
+                assert_eq!(p.timeout, DEFAULT_UPSTREAM_TIMEOUT);
+                assert!(!p.preserve_host);
+                assert_eq!(p.balance, Balance::RoundRobin);
+                assert_eq!(p.max_fails, DEFAULT_MAX_FAILS);
+                assert!(p.health_check.is_none());
             }
             other => panic!("unexpected action {other:?}"),
         }
@@ -570,7 +721,7 @@ mod tests {
     #[test]
     fn rejects_bad_routes() {
         assert!(route_error("").contains("no routes"));
-        assert!(route_error("[[route]]\npath = \"/\"").contains("one of `proxy` or `root`"));
+        assert!(route_error("[[route]]\npath = \"/\"").contains("one of `proxy`"));
         assert!(route_error("[[route]]\nproxy = \"http://a\"\nroot = \"/x\"").contains("not both"));
         assert!(route_error("[[route]]\npath = \"api\"\nproxy = \"http://a\"")
             .contains("start with '/'"));
@@ -583,6 +734,48 @@ mod tests {
             route_error("[[route]]\nroot = \"/x\"\nindex = \"../etc\"").contains("plain file name")
         );
         assert!(route_error("[[route]]\nproxy = \"http://a\"\nbogus = 1").contains("unknown field"));
+    }
+
+    #[test]
+    fn parses_load_balanced_route() {
+        let cfg = Config::from_toml(
+            r#"
+            [[route]]
+            upstreams = ["http://10.0.0.1:80", "http://10.0.0.2:80/base"]
+            balance = "least_conn"
+            max_fails = 5
+            fail_timeout_secs = 30
+
+            [route.health_check]
+            path = "/healthz"
+            interval_secs = 5
+            "#,
+        )
+        .unwrap();
+        let RouteAction::Proxy(p) = cfg.routes[0].action(0).unwrap() else { panic!() };
+        assert_eq!(p.upstreams.len(), 2);
+        assert_eq!(p.balance, Balance::LeastConn);
+        assert_eq!(p.max_fails, 5);
+        assert_eq!(p.fail_timeout, Duration::from_secs(30));
+        let hc = p.health_check.unwrap();
+        assert_eq!(hc.path, "/healthz");
+        assert_eq!(hc.interval(), Duration::from_secs(5));
+        assert_eq!(hc.timeout(), Duration::from_secs(2));
+        assert_eq!((hc.unhealthy_threshold, hc.healthy_threshold), (2, 1));
+
+        let lb =
+            |extra: &str| format!("[[route]]\nupstreams = [\"http://a\", \"http://b\"]\n{extra}");
+        assert!(route_error("[[route]]\nupstreams = []").contains("at least one URL"));
+        assert!(route_error("[[route]]\nupstreams = [\"http://a\", \"http://a\"]")
+            .contains("listed twice"));
+        assert!(route_error("[[route]]\nproxy = \"http://a\"\nupstreams = [\"http://b\"]")
+            .contains("not both"));
+        assert!(route_error(&lb("balance = \"random\"")).contains("unknown variant"));
+        assert!(route_error(&lb("[route.health_check]\npath = \"x\"")).contains("must start with"));
+        assert!(route_error(&lb("[route.health_check]\npath = \"/\"\ninterval_secs = 0"))
+            .contains("greater than 0"));
+        assert!(route_error("[[route]]\nroot = \"/x\"\nbalance = \"ip_hash\"")
+            .contains("only apply to proxy routes"));
     }
 
     #[test]
