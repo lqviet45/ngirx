@@ -4,17 +4,20 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use http::header::{self, HeaderValue};
-use http::{Request, Response, StatusCode};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::Body as _;
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use ngirx_config::{CompressionConfig, Config, ConfigError, RouteAction};
+use ngirx_config::{CompressionConfig, Config, ConfigError, RouteAction, TlsConfig};
+use ngirx_tls::acme::{self, Challenges};
 use ngirx_tls::TlsError;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -23,8 +26,10 @@ use tokio_util::task::TaskTracker;
 
 use crate::body::{self, Body};
 use crate::compress;
-use crate::proxy::{Peer, Proxy};
+use crate::metrics::{Listener, Metrics};
+use crate::proxy::{Peer, Proxy, ProxyError};
 use crate::router::{normalize_host, Router};
+use crate::upstream;
 use crate::SERVER_HEADER;
 
 /// The part of the config that can change on reload. Each request loads the
@@ -34,15 +39,33 @@ struct State {
     router: Router,
     access_log: bool,
     compression: CompressionConfig,
+    /// Stops this state's health check tasks when it is replaced or dropped.
+    health_checks: CancellationToken,
 }
 
 impl State {
-    fn new(config: &Config) -> Result<Self, ConfigError> {
+    /// Must run inside the Tokio runtime: it starts the health check tasks.
+    fn new(config: &Config, metrics: &Metrics) -> Result<Self, ConfigError> {
+        let mut router = Router::new(config)?;
+        router.attach_metrics(metrics);
+        let health_checks = CancellationToken::new();
+        for (pool, hc) in router.pools() {
+            if let Some(hc) = hc {
+                upstream::spawn_health_checks(pool.clone(), hc.clone(), health_checks.clone());
+            }
+        }
         Ok(Self {
-            router: Router::new(config)?,
+            router,
             access_log: config.log.access_log,
             compression: config.compression.clone(),
+            health_checks,
         })
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.health_checks.cancel();
     }
 }
 
@@ -50,13 +73,17 @@ impl State {
 struct TlsState {
     acceptor: TlsAcceptor,
     handshake_timeout: Duration,
+    /// The config this state was built from, to rebuild it when ACME
+    /// writes new certificate files.
+    config: TlsConfig,
 }
 
 impl TlsState {
-    fn new(tls: &ngirx_config::TlsConfig) -> Result<Self, TlsError> {
+    fn new(tls: &TlsConfig) -> Result<Self, TlsError> {
         Ok(Self {
             acceptor: TlsAcceptor::from(ngirx_tls::server_config(tls)?),
             handshake_timeout: tls.handshake_timeout(),
+            config: tls.clone(),
         })
     }
 }
@@ -66,6 +93,8 @@ impl TlsState {
 struct Fixed {
     listen: SocketAddr,
     tls_listen: Option<SocketAddr>,
+    metrics_listen: Option<SocketAddr>,
+    metrics_path: String,
     header_read_timeout: Duration,
     shutdown_timeout: Duration,
     http2_max_concurrent_streams: u32,
@@ -76,6 +105,8 @@ impl Fixed {
         Self {
             listen: config.server.listen,
             tls_listen: config.tls.as_ref().map(|t| t.listen),
+            metrics_listen: config.metrics.as_ref().map(|m| m.listen),
+            metrics_path: config.metrics.as_ref().map_or_else(String::new, |m| m.path.clone()),
             header_read_timeout: config.server.header_read_timeout(),
             shutdown_timeout: config.server.shutdown_timeout(),
             http2_max_concurrent_streams: config
@@ -91,6 +122,45 @@ struct Shared {
     tls: ArcSwapOption<TlsState>,
     proxy: Proxy,
     fixed: Fixed,
+    metrics: Arc<Metrics>,
+    /// Every connection task; its length is the open connection count.
+    tasks: TaskTracker,
+    /// Pending ACME HTTP-01 challenge answers.
+    acme_challenges: Arc<Challenges>,
+    /// Stops the running ACME manager (restarted on every reload).
+    acme_stop: Mutex<Option<CancellationToken>>,
+}
+
+/// (Re)starts the ACME manager for `tls`, stopping the previous one.
+fn start_acme(shared: &Arc<Shared>, tls: Option<&TlsConfig>) {
+    let mut slot = shared.acme_stop.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(old) = slot.take() {
+        old.cancel();
+    }
+    let Some(tls) = tls.filter(|t| t.acme.is_some() && t.certs.iter().any(|c| c.acme)) else {
+        return;
+    };
+    if shared.fixed.listen.port() != 80 {
+        tracing::warn!(
+            listen = %shared.fixed.listen,
+            "ACME HTTP-01 needs port 80: make sure it reaches server.listen"
+        );
+    }
+    let stop = CancellationToken::new();
+    *slot = Some(stop.clone());
+    let weak = Arc::downgrade(shared);
+    let on_update = move || {
+        let Some(shared) = weak.upgrade() else { return };
+        let Some(current) = shared.tls.load_full() else { return };
+        match TlsState::new(&current.config) {
+            Ok(state) => {
+                shared.tls.store(Some(Arc::new(state)));
+                tracing::info!("TLS certificates reloaded after ACME update");
+            }
+            Err(e) => tracing::error!(error = %e, "could not load the new ACME certificate"),
+        }
+    };
+    tokio::spawn(acme::run(tls.clone(), shared.acme_challenges.clone(), on_update, stop));
 }
 
 /// How the client reached us; used for `X-Forwarded-Proto`.
@@ -115,6 +185,7 @@ impl Scheme {
 pub struct Server {
     listener: TcpListener,
     tls_listener: Option<TcpListener>,
+    metrics_listener: Option<TcpListener>,
     shared: Arc<Shared>,
 }
 
@@ -192,6 +263,18 @@ impl Reloader {
     /// New requests (also on existing keep-alive connections) see the new
     /// routes; requests already in flight finish with the old ones.
     pub fn reload(&self, config: &Config) -> Result<(), ReloadError> {
+        let result = self.try_reload(config);
+        self.shared.metrics.reload_finished(result.is_ok());
+        result
+    }
+
+    /// Counts a reload that failed before [`reload`](Self::reload) could
+    /// run, e.g. because the config file did not parse.
+    pub fn reload_failed(&self) {
+        self.shared.metrics.reload_finished(false);
+    }
+
+    fn try_reload(&self, config: &Config) -> Result<(), ReloadError> {
         let fixed = &self.shared.fixed;
         if config.server.listen != fixed.listen {
             return Err(ReloadError::NeedsRestart("server.listen".into()));
@@ -200,7 +283,13 @@ impl Reloader {
         if tls_listen != fixed.tls_listen {
             return Err(ReloadError::NeedsRestart("tls.listen (or enabling/disabling TLS)".into()));
         }
-        let state = State::new(config).map_err(ReloadError::Config)?;
+        let metrics_listen = config.metrics.as_ref().map(|m| m.listen);
+        if metrics_listen != fixed.metrics_listen {
+            return Err(ReloadError::NeedsRestart(
+                "metrics.listen (or enabling/disabling metrics)".into(),
+            ));
+        }
+        let state = State::new(config, &self.shared.metrics).map_err(ReloadError::Config)?;
         let tls = match &config.tls {
             Some(tls) => Some(Arc::new(TlsState::new(tls).map_err(ReloadError::Tls)?)),
             None => None,
@@ -211,6 +300,7 @@ impl Reloader {
         }
         self.shared.state.store(Arc::new(state));
         self.shared.tls.store(tls);
+        start_acme(&self.shared, config.tls.as_ref());
         Ok(())
     }
 }
@@ -223,7 +313,8 @@ impl Server {
     /// Builds the routing table, loads TLS certificates (if configured) and
     /// binds the listeners.
     pub async fn bind(config: &Config) -> Result<Self, BindError> {
-        let state = State::new(config).map_err(BindError::Config)?;
+        let metrics = Arc::new(Metrics::new());
+        let state = State::new(config, &metrics).map_err(BindError::Config)?;
         let tls = match &config.tls {
             Some(tls) => Some(Arc::new(TlsState::new(tls).map_err(BindError::Tls)?)),
             None => None,
@@ -235,16 +326,22 @@ impl Server {
             Some(addr) => Some(bind_listener(addr).map_err(|e| BindError::Io(addr, e))?),
             None => None,
         };
-        Ok(Self {
-            listener,
-            tls_listener,
-            shared: Arc::new(Shared {
-                state: ArcSwap::from_pointee(state),
-                tls: ArcSwapOption::new(tls),
-                proxy: Proxy::new(),
-                fixed,
-            }),
-        })
+        let metrics_listener = match fixed.metrics_listen {
+            Some(addr) => Some(bind_listener(addr).map_err(|e| BindError::Io(addr, e))?),
+            None => None,
+        };
+        let shared = Arc::new(Shared {
+            state: ArcSwap::from_pointee(state),
+            tls: ArcSwapOption::new(tls),
+            proxy: Proxy::new(),
+            fixed,
+            metrics,
+            tasks: TaskTracker::new(),
+            acme_challenges: Arc::default(),
+            acme_stop: Mutex::new(None),
+        });
+        start_acme(&shared, config.tls.as_ref());
+        Ok(Self { listener, tls_listener, metrics_listener, shared })
     }
 
     /// Address of the plain HTTP listener.
@@ -252,9 +349,20 @@ impl Server {
         self.listener.local_addr()
     }
 
+    /// Address of the metrics listener, if `[metrics]` is configured.
+    pub fn metrics_local_addr(&self) -> Option<std::io::Result<SocketAddr>> {
+        self.metrics_listener.as_ref().map(TcpListener::local_addr)
+    }
+
     /// Address of the HTTPS listener, if TLS is configured.
     pub fn tls_local_addr(&self) -> Option<std::io::Result<SocketAddr>> {
         self.tls_listener.as_ref().map(TcpListener::local_addr)
+    }
+
+    /// The HTTP-01 challenge answers served under
+    /// `/.well-known/acme-challenge/` on the plain listener.
+    pub fn acme_challenges(&self) -> Arc<Challenges> {
+        self.shared.acme_challenges.clone()
     }
 
     /// A handle for applying new configs while the server runs.
@@ -268,7 +376,7 @@ impl Server {
         let fixed = &self.shared.fixed;
         // Every connection task is tracked; on shutdown the token asks each
         // one to finish its in-flight requests and close.
-        let tasks = TaskTracker::new();
+        let tasks = self.shared.tasks.clone();
         let stop = CancellationToken::new();
         let mut h1 = http1::Builder::new();
         h1.timer(TokioTimer::new()).header_read_timeout(fixed.header_read_timeout).keep_alive(true);
@@ -287,6 +395,7 @@ impl Server {
             tokio::select! {
                 res = self.listener.accept() => {
                     let Some((stream, remote)) = accepted(res).await else { continue };
+                    self.shared.metrics.connection_accepted(Listener::Http);
                     let shared = self.shared.clone();
                     let svc = service_fn(move |req| handle(shared.clone(), req, remote, Scheme::Http));
                     let conn = h1.serve_connection(TokioIo::new(stream), svc).with_upgrades();
@@ -300,6 +409,7 @@ impl Server {
                 res = accept_opt(self.tls_listener.as_ref()) => {
                     let Some((stream, remote)) = accepted(res).await else { continue };
                     let Some(tls) = self.shared.tls.load_full() else { continue };
+                    self.shared.metrics.connection_accepted(Listener::Https);
                     tasks.spawn(serve_tls(
                         stream,
                         remote,
@@ -310,6 +420,16 @@ impl Server {
                         stop.clone(),
                     ));
                 }
+                res = accept_opt(self.metrics_listener.as_ref()) => {
+                    let Some((stream, _)) = accepted(res).await else { continue };
+                    let shared = self.shared.clone();
+                    let svc = service_fn(move |req| serve_metrics(shared.clone(), req));
+                    let conn = h1.serve_connection(TokioIo::new(stream), svc);
+                    let stop = stop.clone();
+                    tasks.spawn(async move {
+                        let _ = drive(conn, stop, |c| c.graceful_shutdown()).await;
+                    });
+                }
                 () = &mut shutdown => break,
             }
         }
@@ -318,6 +438,7 @@ impl Server {
         let shutdown_timeout = fixed.shutdown_timeout;
         drop(self.listener);
         drop(self.tls_listener);
+        drop(self.metrics_listener);
         stop.cancel();
         tasks.close();
         tokio::select! {
@@ -404,10 +525,12 @@ async fn serve_tls(
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             tracing::debug!(%remote, error = %e, "TLS handshake failed");
+            shared.metrics.tls_handshake_failed();
             return;
         }
         Err(_) => {
             tracing::debug!(%remote, "TLS handshake timed out");
+            shared.metrics.tls_handshake_failed();
             return;
         }
     };
@@ -425,6 +548,39 @@ async fn serve_tls(
     }
 }
 
+/// Serves the metrics endpoint.
+async fn serve_metrics(
+    shared: Arc<Shared>,
+    req: Request<Incoming>,
+) -> Result<Response<Body>, Infallible> {
+    if req.uri().path() != shared.fixed.metrics_path {
+        return Ok(body::status_response(StatusCode::NOT_FOUND));
+    }
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return Ok(body::status_response(StatusCode::METHOD_NOT_ALLOWED));
+    }
+    let state = shared.state.load_full();
+    // The metrics connection itself is one of the tracked tasks.
+    let text = shared.metrics.render(&state.router, shared.tasks.len().saturating_sub(1));
+    let mut res = Response::new(body::full(text));
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    Ok(res)
+}
+
+/// Errors that count against an upstream's health (not HTTP error statuses).
+fn is_upstream_failure<T>(result: &Result<T, ProxyError>) -> bool {
+    matches!(
+        result,
+        Err(ProxyError::Timeout
+            | ProxyError::Upstream(_)
+            | ProxyError::Connect(_)
+            | ProxyError::Http(_))
+    )
+}
+
 async fn handle(
     shared: Arc<Shared>,
     req: Request<Incoming>,
@@ -432,6 +588,15 @@ async fn handle(
     scheme: Scheme,
 ) -> Result<Response<Body>, Infallible> {
     let start = Instant::now();
+    if scheme == Scheme::Http && req.uri().path().starts_with(acme::CHALLENGE_PREFIX) {
+        if let Some(key_auth) = shared.acme_challenges.answer(req.uri().path()) {
+            tracing::info!(%remote, path = req.uri().path(), "answering ACME challenge");
+            let mut res = Response::new(body::full(key_auth));
+            res.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            return Ok(res);
+        }
+    }
     let state = shared.state.load_full();
     let method = req.method().clone();
     let version = req.version();
@@ -456,26 +621,79 @@ async fn handle(
     let mut route_label = String::from("-");
     let mut upstream_label = String::from("-");
 
-    let res = match state.router.find(&host, &path) {
+    let found = state.router.find(&host, &path);
+    // Rate limiting runs before any work for the route (exactly once).
+    let refused = found.and_then(|r| r.limiter.as_ref()).and_then(|l| l.check(remote.ip()).err());
+    let res = match found {
         None => body::status_response(StatusCode::NOT_FOUND),
+        Some(route) if refused.is_some() => {
+            route_label = route.label();
+            if let Some(m) = &route.metrics {
+                m.rate_limited();
+            }
+            let wait = refused.unwrap_or_default();
+            let mut res = body::status_response(StatusCode::TOO_MANY_REQUESTS);
+            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs.max(1)));
+            res
+        }
         Some(route) => {
             route_label = route.label();
             let rewritten = route.rewrite_path(&path).into_owned();
             match &route.action {
-                RouteAction::Proxy { upstream, preserve_host, timeout } => {
-                    upstream_label = upstream.to_string();
-                    match shared
+                RouteAction::Proxy(proxy) => {
+                    let pool = route.pool.as_ref().expect("proxy routes always have a pool");
+                    let peer = Peer { addr: remote, scheme };
+                    // Bodyless safe requests can be replayed on another
+                    // upstream when the first one cannot be reached.
+                    let replay = (pool.targets().len() > 1
+                        && matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+                        && req.body().is_end_stream()
+                        && !req.headers().contains_key(header::UPGRADE))
+                    .then(|| (req.uri().clone(), req.version(), req.headers().clone()));
+                    let req = req.map(|b| b.map_err(|e| Box::new(e) as body::BoxError).boxed());
+
+                    let pick = pool.pick(remote.ip());
+                    upstream_label = pick.target().uri.to_string();
+                    let mut result = shared
                         .proxy
                         .forward(
                             req,
-                            upstream,
+                            &pick.target().uri,
                             &rewritten,
-                            *preserve_host,
-                            *timeout,
-                            Peer { addr: remote, scheme },
+                            proxy.preserve_host,
+                            proxy.timeout,
+                            peer,
                         )
-                        .await
-                    {
+                        .await;
+                    pool.report(pick.target(), !is_upstream_failure(&result));
+
+                    if let (Err(e), Some((uri, version, headers))) = (&result, replay) {
+                        if e.is_connect() {
+                            let retry = pool.pick_other(remote.ip(), pick.target());
+                            tracing::debug!(upstream = %upstream_label, retry = %retry.target().uri, error = %e, "retrying on another upstream");
+                            let mut again = Request::new(body::empty());
+                            *again.method_mut() = method.clone();
+                            *again.uri_mut() = uri;
+                            *again.version_mut() = version;
+                            *again.headers_mut() = headers;
+                            upstream_label = retry.target().uri.to_string();
+                            result = shared
+                                .proxy
+                                .forward(
+                                    again,
+                                    &retry.target().uri,
+                                    &rewritten,
+                                    proxy.preserve_host,
+                                    proxy.timeout,
+                                    peer,
+                                )
+                                .await;
+                            pool.report(retry.target(), !is_upstream_failure(&result));
+                        }
+                    }
+                    drop(pick);
+                    match result {
                         Ok(res) => res,
                         Err(e) => {
                             tracing::warn!(%remote, route = %route_label, upstream = %upstream_label, error = %e, "proxy error");
@@ -501,6 +719,12 @@ async fn handle(
 
     let mut res = compress::apply(res, &method, encoding, &state.compression);
     res.headers_mut().entry(header::SERVER).or_insert(HeaderValue::from_static(SERVER_HEADER));
+
+    let elapsed = start.elapsed();
+    match found.and_then(|r| r.metrics.as_deref()) {
+        Some(m) => m.observe(res.status().as_u16(), elapsed),
+        None => shared.metrics.unmatched().observe(res.status().as_u16(), elapsed),
+    }
 
     if state.access_log {
         let status = res.status().as_u16();

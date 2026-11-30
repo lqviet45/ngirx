@@ -10,7 +10,13 @@
 //! There is no fallback to a less specific host once one has matched, so a
 //! host's routes are fully isolated from each other.
 
-use ngirx_config::{Config, ConfigError, RouteAction};
+use std::sync::Arc;
+
+use ngirx_config::{Config, ConfigError, HealthCheckConfig, RouteAction};
+
+use crate::metrics::{Metrics, RouteMetrics};
+use crate::ratelimit::RateLimiter;
+use crate::upstream::UpstreamPool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HostPattern {
@@ -60,6 +66,12 @@ pub struct Route {
     prefix: String,
     pub strip_prefix: bool,
     pub action: RouteAction,
+    /// Upstream pool, for proxy routes.
+    pub pool: Option<Arc<UpstreamPool>>,
+    /// Per-client rate limiter, when `[route.rate_limit]` is set.
+    pub limiter: Option<Arc<RateLimiter>>,
+    /// Metrics for this route, once attached with [`Router::attach_metrics`].
+    pub metrics: Option<Arc<RouteMetrics>>,
 }
 
 impl Route {
@@ -107,8 +119,20 @@ impl Router {
             let action = rc.action(index)?;
             let host = HostPattern::parse(rc.host.as_deref());
             let prefix = rc.path.trim_end_matches('/').to_owned();
-            let route =
-                Route { index, host: host.clone(), prefix, strip_prefix: rc.strip_prefix, action };
+            let pool = match &action {
+                RouteAction::Proxy(p) => Some(Arc::new(UpstreamPool::new(p))),
+                RouteAction::Static { .. } => None,
+            };
+            let route = Route {
+                index,
+                host: host.clone(),
+                prefix,
+                strip_prefix: rc.strip_prefix,
+                action,
+                pool,
+                limiter: rc.rate_limit.as_ref().map(|rl| Arc::new(RateLimiter::new(rl))),
+                metrics: None,
+            };
             match groups.iter_mut().find(|(h, _)| *h == host) {
                 Some((_, routes)) => {
                     if routes.iter().any(|r| r.prefix == route.prefix) {
@@ -127,6 +151,29 @@ impl Router {
             routes.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
         }
         Ok(Self { groups })
+    }
+
+    /// All routes, most specific first.
+    pub fn routes(&self) -> impl Iterator<Item = &Route> {
+        self.groups.iter().flat_map(|(_, routes)| routes.iter())
+    }
+
+    /// Connects every route to its counters in `metrics` (by label, so the
+    /// series continue across reloads).
+    pub fn attach_metrics(&mut self, metrics: &Metrics) {
+        for (_, routes) in &mut self.groups {
+            for route in routes {
+                route.metrics = Some(metrics.route(&route.label()));
+            }
+        }
+    }
+
+    /// Every upstream pool together with its route's health check settings.
+    pub fn pools(&self) -> impl Iterator<Item = (&Arc<UpstreamPool>, Option<&HealthCheckConfig>)> {
+        self.groups.iter().flat_map(|(_, routes)| routes.iter()).filter_map(|r| {
+            let RouteAction::Proxy(p) = &r.action else { return None };
+            r.pool.as_ref().map(|pool| (pool, p.health_check.as_ref()))
+        })
     }
 
     /// Finds the route for a request. `host` must already be normalized

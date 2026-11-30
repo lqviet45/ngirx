@@ -3,10 +3,13 @@
 
 pub mod body;
 pub mod compress;
+pub mod metrics;
 pub mod proxy;
+pub mod ratelimit;
 pub mod router;
 pub mod server;
 pub mod static_files;
+pub mod upstream;
 
 pub use server::Server;
 

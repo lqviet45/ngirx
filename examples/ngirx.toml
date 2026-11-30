@@ -18,6 +18,11 @@ format = "text"
 # One structured event per request on the `ngirx::access` target.
 access_log = true
 
+# Prometheus metrics on a private port (no authentication: keep it on loopback).
+[metrics]
+listen = "127.0.0.1:9090"
+path = "/metrics"
+
 # Response compression for text-like content (HTML, CSS, JS, JSON, SVG...).
 [compression]
 enabled = true
@@ -47,6 +52,17 @@ brotli_quality = 4
 # key = "/etc/letsencrypt/live/example.com/privkey.pem"
 # default = true
 #
+# # Automatic certificates (Let's Encrypt). Needs port 80 reaching server.listen.
+# [tls.acme]
+# agree_tos = true
+# email = "admin@example.com"
+# directory = "letsencrypt-staging"   # switch to "letsencrypt" once it works
+# cache_dir = "/var/lib/ngirx/acme"
+#
+# [[tls.cert]]
+# domains = ["blog.example.com"]
+# acme = true
+#
 # [[tls.cert]]
 # domains = ["*.apps.example.com"]
 # cert = "/etc/ngirx/apps/fullchain.pem"
@@ -70,6 +86,26 @@ timeout_secs = 30
 host = "app.example.com"
 proxy = "http://127.0.0.1:4000"
 preserve_host = true
+
+# Slow down brute force on a login endpoint: 1 request/s per client, bursts of 5.
+[[route]]
+path = "/api/login"
+proxy = "http://127.0.0.1:3000"
+[route.rate_limit]
+requests_per_second = 1
+burst = 5
+
+# Load balance a service over several instances, with health checks.
+[[route]]
+host = "api.example.com"
+upstreams = ["http://127.0.0.1:3001", "http://127.0.0.1:3002"]
+balance = "round_robin"
+max_fails = 3
+fail_timeout_secs = 10
+
+[route.health_check]
+path = "/healthz"
+interval_secs = 10
 
 # WebSocket backends need nothing special: Upgrade requests are proxied.
 [[route]]

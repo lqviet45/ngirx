@@ -61,6 +61,9 @@ pub struct Config {
     /// Response compression (gzip / brotli). Off by default.
     #[serde(default)]
     pub compression: CompressionConfig,
+    /// Prometheus metrics endpoint. Off by default.
+    #[serde(default)]
+    pub metrics: Option<MetricsConfig>,
     /// Optional TLS (HTTPS) listener. When absent only plain HTTP is served.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
@@ -144,6 +147,56 @@ pub struct TlsConfig {
     /// Certificates, one table per certificate/key pair.
     #[serde(default, rename = "cert")]
     pub certs: Vec<CertConfig>,
+    /// Automatic certificates (Let's Encrypt or another ACME CA).
+    #[serde(default)]
+    pub acme: Option<AcmeConfig>,
+}
+
+/// `[tls.acme]`: automatic certificates with the HTTP-01 challenge.
+///
+/// The CA connects to port 80 of every domain, so the plain HTTP listener
+/// (`server.listen`) must be reachable on port 80 from the internet.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeConfig {
+    /// You must accept the CA's terms of service (for Let's Encrypt:
+    /// <https://letsencrypt.org/repository/>).
+    pub agree_tos: bool,
+    /// Contact address for expiry and policy mails. Recommended.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// `letsencrypt` (default), `letsencrypt-staging`, or a directory URL.
+    #[serde(default = "default_acme_directory")]
+    pub directory: String,
+    /// Where the account key and certificates are stored. Must persist
+    /// across restarts (CAs rate-limit new certificates).
+    #[serde(default = "default_acme_cache_dir")]
+    pub cache_dir: PathBuf,
+}
+
+impl AcmeConfig {
+    /// The ACME directory URL.
+    pub fn directory_url(&self) -> &str {
+        match self.directory.as_str() {
+            "letsencrypt" => "https://acme-v02.api.letsencrypt.org/directory",
+            "letsencrypt-staging" => "https://acme-staging-v02.api.letsencrypt.org/directory",
+            url => url,
+        }
+    }
+
+    /// Directory holding the files for the certificate whose first domain
+    /// is `first_domain`.
+    pub fn cert_dir(&self, first_domain: &str) -> PathBuf {
+        self.cache_dir.join(first_domain.trim().to_ascii_lowercase())
+    }
+}
+
+fn default_acme_directory() -> String {
+    "letsencrypt".to_owned()
+}
+
+fn default_acme_cache_dir() -> PathBuf {
+    PathBuf::from("/var/lib/ngirx/acme")
 }
 
 impl TlsConfig {
@@ -175,9 +228,46 @@ impl TlsConfig {
             return err("only one [[tls.cert]] may set `default = true`".into());
         }
         let mut seen = std::collections::HashMap::new();
+        if let Some(acme) = &self.acme {
+            if !acme.agree_tos {
+                return err(
+                    "acme: set `agree_tos = true` to accept the CA's terms of service".into()
+                );
+            }
+            let url = acme.directory_url();
+            if !url.starts_with("https://") {
+                return err(format!(
+                    "acme.directory {:?} must be letsencrypt, letsencrypt-staging or an https:// URL",
+                    acme.directory
+                ));
+            }
+            if let Some(email) = &acme.email {
+                if !email.contains('@') || email.contains(char::is_whitespace) {
+                    return err(format!("acme.email {email:?} is not an email address"));
+                }
+            }
+        }
         for (i, cert) in self.certs.iter().enumerate() {
             if cert.domains.is_empty() {
                 return err(format!("cert #{i}: `domains` must list at least one name"));
+            }
+            if cert.acme {
+                if self.acme.is_none() {
+                    return err(format!("cert #{i}: `acme = true` needs a [tls.acme] section"));
+                }
+                if cert.cert.is_some() || cert.key.is_some() {
+                    return err(format!(
+                        "cert #{i}: `acme = true` certificates are managed in acme.cache_dir; \
+                         remove `cert` and `key`"
+                    ));
+                }
+                if cert.domains.iter().any(|d| d.trim().starts_with('*')) {
+                    return err(format!(
+                        "cert #{i}: wildcard domains need the DNS-01 challenge, which is not supported yet"
+                    ));
+                }
+            } else if cert.cert.is_none() || cert.key.is_none() {
+                return err(format!("cert #{i}: set `cert` and `key`, or `acme = true`"));
             }
             for domain in &cert.domains {
                 let name = domain.trim().to_ascii_lowercase();
@@ -206,9 +296,17 @@ pub struct CertConfig {
     /// or a leading wildcard (`*.example.com`, one label deep).
     pub domains: Vec<String>,
     /// PEM file with the certificate chain, leaf first (e.g. `fullchain.pem`).
-    pub cert: PathBuf,
+    /// Required unless `acme = true`.
+    #[serde(default)]
+    pub cert: Option<PathBuf>,
     /// PEM file with the private key (PKCS#8, PKCS#1 or SEC1).
-    pub key: PathBuf,
+    /// Required unless `acme = true`.
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+    /// Obtain and renew this certificate automatically via ACME
+    /// (`[tls.acme]`). The files are kept in `tls.acme.cache_dir`.
+    #[serde(default)]
+    pub acme: bool,
     /// Serve this certificate when the client's SNI matches no domain.
     #[serde(default)]
     pub default: bool,
@@ -231,6 +329,27 @@ fn default_h2_streams() -> u32 {
 
 fn default_handshake_timeout() -> u64 {
     10
+}
+
+/// `[metrics]`: a separate listener serving Prometheus text format.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// Address for the metrics listener. Keep it private (loopback or an
+    /// internal interface); it has no authentication.
+    #[serde(default = "default_metrics_listen")]
+    pub listen: SocketAddr,
+    /// Path of the metrics endpoint. Default `/metrics`.
+    #[serde(default = "default_metrics_path")]
+    pub path: String,
+}
+
+fn default_metrics_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 9090))
+}
+
+fn default_metrics_path() -> String {
+    "/metrics".to_owned()
 }
 
 /// On-the-fly response compression.
@@ -357,6 +476,26 @@ pub struct RouteConfig {
     /// Upstream base URL for reverse proxying, e.g. `http://127.0.0.1:3000`.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// Several upstream base URLs to load balance across (instead of `proxy`).
+    #[serde(default)]
+    pub upstreams: Option<Vec<String>>,
+    /// How to pick an upstream: `round_robin` (default), `least_conn` or
+    /// `ip_hash`.
+    #[serde(default)]
+    pub balance: Option<Balance>,
+    /// Consecutive failed attempts (connect errors / timeouts) after which an
+    /// upstream is taken out of rotation for `fail_timeout_secs`. Default 3.
+    #[serde(default)]
+    pub max_fails: Option<u32>,
+    /// Seconds a failed upstream stays out of rotation. Default 10.
+    #[serde(default)]
+    pub fail_timeout_secs: Option<u64>,
+    /// Active health checks against every upstream of this route.
+    #[serde(default)]
+    pub health_check: Option<HealthCheckConfig>,
+    /// Per-client request rate limit for this route.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
     /// Directory to serve static files from.
     #[serde(default)]
     pub root: Option<PathBuf>,
@@ -378,11 +517,158 @@ fn default_path() -> String {
     "/".to_owned()
 }
 
+/// `[route.rate_limit]`: a token bucket per client address.
+///
+/// Each client may send `burst` requests at once, refilled at
+/// `requests_per_second`. IPv6 clients are grouped by /64, since one host
+/// usually controls a whole /64.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitConfig {
+    /// Sustained rate per client. Fractions are allowed (`0.5` = one request
+    /// every two seconds).
+    pub requests_per_second: f64,
+    /// Requests a client may send in a burst. Default: twice the rate,
+    /// at least 1.
+    #[serde(default)]
+    pub burst: Option<u32>,
+    /// Upper bound on tracked clients for this route; the least recently
+    /// seen are forgotten first. Default 100000 (a few MB at most).
+    #[serde(default = "default_rl_max_clients")]
+    pub max_clients: usize,
+}
+
+impl RateLimitConfig {
+    pub fn burst(&self) -> u32 {
+        self.burst.unwrap_or_else(|| {
+            let twice = (self.requests_per_second * 2.0).ceil();
+            if twice >= f64::from(u32::MAX) {
+                u32::MAX
+            } else {
+                // Positive and finite: checked in validation.
+                (twice as u32).max(1)
+            }
+        })
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !self.requests_per_second.is_finite() || self.requests_per_second <= 0.0 {
+            return Err("rate_limit.requests_per_second must be greater than 0".into());
+        }
+        if self.burst == Some(0) {
+            return Err("rate_limit.burst must be at least 1".into());
+        }
+        if self.max_clients == 0 {
+            return Err("rate_limit.max_clients must be greater than 0".into());
+        }
+        Ok(())
+    }
+}
+
+fn default_rl_max_clients() -> usize {
+    100_000
+}
+
+/// Load balancing policy for a route with several upstreams.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Balance {
+    /// Take turns, skipping upstreams that are down.
+    #[default]
+    RoundRobin,
+    /// Pick the upstream with the fewest requests in flight.
+    LeastConn,
+    /// Same client IP goes to the same upstream while it is up.
+    IpHash,
+}
+
+/// `[route.health_check]`: periodic `GET` against each upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheckConfig {
+    /// Path to request, e.g. `/healthz`. Any 2xx or 3xx answer is healthy.
+    pub path: String,
+    /// Seconds between checks. Default 10.
+    #[serde(default = "default_hc_interval")]
+    pub interval_secs: u64,
+    /// Seconds to wait for an answer. Default 2.
+    #[serde(default = "default_hc_timeout")]
+    pub timeout_secs: u64,
+    /// Failed checks in a row before an upstream is marked down. Default 2.
+    #[serde(default = "default_hc_unhealthy")]
+    pub unhealthy_threshold: u32,
+    /// Passed checks in a row before a down upstream is used again. Default 1.
+    #[serde(default = "default_hc_healthy")]
+    pub healthy_threshold: u32,
+}
+
+impl HealthCheckConfig {
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs(self.interval_secs)
+    }
+
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs)
+    }
+}
+
+fn default_hc_interval() -> u64 {
+    10
+}
+
+fn default_hc_timeout() -> u64 {
+    2
+}
+
+fn default_hc_unhealthy() -> u32 {
+    2
+}
+
+fn default_hc_healthy() -> u32 {
+    1
+}
+
+/// A validated proxy route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyAction {
+    /// At least one upstream base URL.
+    pub upstreams: Vec<Uri>,
+    pub balance: Balance,
+    pub preserve_host: bool,
+    pub timeout: Duration,
+    pub max_fails: u32,
+    pub fail_timeout: Duration,
+    pub health_check: Option<HealthCheckConfig>,
+}
+
 /// What a validated route does with a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteAction {
-    Proxy { upstream: Uri, preserve_host: bool, timeout: Duration },
+    Proxy(ProxyAction),
     Static { root: PathBuf, index: String },
+}
+
+/// Default for `max_fails`.
+pub const DEFAULT_MAX_FAILS: u32 = 3;
+/// Default for `fail_timeout_secs`.
+pub const DEFAULT_FAIL_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn parse_upstream(url: &str) -> Result<Uri, String> {
+    let upstream: Uri = url.parse().map_err(|e| format!("invalid proxy URL {url:?}: {e}"))?;
+    match upstream.scheme_str() {
+        Some("http") => {}
+        Some("https") => {
+            return Err("https upstreams are not supported yet (planned for a later release)".into())
+        }
+        _ => return Err(format!("proxy URL {url:?} must start with http://")),
+    }
+    if upstream.authority().is_none() {
+        return Err(format!("proxy URL {url:?} has no host"));
+    }
+    if upstream.query().is_some() {
+        return Err(format!("proxy URL {url:?} must not contain a query"));
+    }
+    Ok(upstream)
 }
 
 /// Default upstream timeout when a proxy route does not set one.
@@ -413,27 +699,39 @@ impl RouteConfig {
             }
         }
 
-        match (&self.proxy, &self.root) {
+        if let Some(rl) = &self.rate_limit {
+            rl.validate().map_err(err)?;
+        }
+
+        let proxy_list: Option<Vec<&str>> = match (&self.proxy, &self.upstreams) {
+            (Some(_), Some(_)) => {
+                return Err(err("set either `proxy` or `upstreams`, not both".into()))
+            }
+            (Some(p), None) => Some(vec![p.as_str()]),
+            (None, Some(list)) => {
+                if list.is_empty() {
+                    return Err(err("`upstreams` must list at least one URL".into()));
+                }
+                Some(list.iter().map(String::as_str).collect())
+            }
+            (None, None) => None,
+        };
+        let lb_options_set = self.balance.is_some()
+            || self.max_fails.is_some()
+            || self.fail_timeout_secs.is_some()
+            || self.health_check.is_some();
+
+        match (proxy_list, &self.root) {
             (Some(_), Some(_)) => Err(err("set either `proxy` or `root`, not both".into())),
-            (None, None) => Err(err("one of `proxy` or `root` is required".into())),
-            (Some(proxy), None) => {
-                let upstream: Uri =
-                    proxy.parse().map_err(|e| err(format!("invalid proxy URL {proxy:?}: {e}")))?;
-                match upstream.scheme_str() {
-                    Some("http") => {}
-                    Some("https") => {
-                        return Err(err(
-                            "https upstreams are not supported yet (planned for a later release)"
-                                .into(),
-                        ))
+            (None, None) => Err(err("one of `proxy`, `upstreams` or `root` is required".into())),
+            (Some(urls), None) => {
+                let mut upstreams = Vec::with_capacity(urls.len());
+                for url in urls {
+                    let uri = parse_upstream(url).map_err(err)?;
+                    if upstreams.contains(&uri) {
+                        return Err(err(format!("upstream {url:?} is listed twice")));
                     }
-                    _ => return Err(err(format!("proxy URL {proxy:?} must start with http://"))),
-                }
-                if upstream.authority().is_none() {
-                    return Err(err(format!("proxy URL {proxy:?} has no host")));
-                }
-                if upstream.query().is_some() {
-                    return Err(err(format!("proxy URL {proxy:?} must not contain a query")));
+                    upstreams.push(uri);
                 }
                 if self.index.is_some() {
                     return Err(err("`index` only applies to static (`root`) routes".into()));
@@ -443,13 +741,41 @@ impl RouteConfig {
                 if timeout.is_zero() {
                     return Err(err("timeout_secs must be greater than 0".into()));
                 }
-                Ok(RouteAction::Proxy { upstream, preserve_host: self.preserve_host, timeout })
+                let max_fails = self.max_fails.unwrap_or(DEFAULT_MAX_FAILS);
+                let fail_timeout =
+                    self.fail_timeout_secs.map(Duration::from_secs).unwrap_or(DEFAULT_FAIL_TIMEOUT);
+                if let Some(hc) = &self.health_check {
+                    if !hc.path.starts_with('/') {
+                        return Err(err(format!(
+                            "health_check.path {:?} must start with '/'",
+                            hc.path
+                        )));
+                    }
+                    if hc.interval_secs == 0 || hc.timeout_secs == 0 {
+                        return Err(err(
+                            "health_check interval_secs and timeout_secs must be greater than 0"
+                                .into(),
+                        ));
+                    }
+                    if hc.unhealthy_threshold == 0 || hc.healthy_threshold == 0 {
+                        return Err(err("health_check thresholds must be greater than 0".into()));
+                    }
+                }
+                Ok(RouteAction::Proxy(ProxyAction {
+                    upstreams,
+                    balance: self.balance.unwrap_or_default(),
+                    preserve_host: self.preserve_host,
+                    timeout,
+                    max_fails,
+                    fail_timeout,
+                    health_check: self.health_check.clone(),
+                }))
             }
             (None, Some(root)) => {
-                if self.preserve_host || self.timeout_secs.is_some() {
-                    return Err(err(
-                        "`preserve_host` and `timeout_secs` only apply to proxy routes".into(),
-                    ));
+                if self.preserve_host || self.timeout_secs.is_some() || lb_options_set {
+                    return Err(err("`preserve_host`, `timeout_secs`, `balance`, `max_fails`, \
+                         `fail_timeout_secs` and `health_check` only apply to proxy routes"
+                        .into()));
                 }
                 let index = self.index.clone().unwrap_or_else(|| "index.html".into());
                 if index.is_empty() || index.contains('/') || index.contains('\\') || index == ".."
@@ -497,6 +823,23 @@ impl Config {
             tls.validate(self.server.listen)?;
         }
         self.compression.validate()?;
+        if let Some(m) = &self.metrics {
+            if !m.path.starts_with('/') {
+                return Err(ConfigError::Invalid(format!(
+                    "metrics.path {:?} must start with '/'",
+                    m.path
+                )));
+            }
+            let taken = m.listen.port() != 0
+                && (m.listen == self.server.listen
+                    || self.tls.as_ref().is_some_and(|t| t.listen == m.listen));
+            if taken {
+                return Err(ConfigError::Invalid(format!(
+                    "metrics.listen {} is already used by another listener",
+                    m.listen
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -519,10 +862,13 @@ mod tests {
         assert!(cfg.log.access_log);
         assert_eq!(cfg.routes[0].path, "/");
         match cfg.routes[0].action(0).unwrap() {
-            RouteAction::Proxy { upstream, timeout, preserve_host } => {
-                assert_eq!(upstream, "http://127.0.0.1:3000");
-                assert_eq!(timeout, DEFAULT_UPSTREAM_TIMEOUT);
-                assert!(!preserve_host);
+            RouteAction::Proxy(p) => {
+                assert_eq!(p.upstreams, vec![Uri::from_static("http://127.0.0.1:3000")]);
+                assert_eq!(p.timeout, DEFAULT_UPSTREAM_TIMEOUT);
+                assert!(!p.preserve_host);
+                assert_eq!(p.balance, Balance::RoundRobin);
+                assert_eq!(p.max_fails, DEFAULT_MAX_FAILS);
+                assert!(p.health_check.is_none());
             }
             other => panic!("unexpected action {other:?}"),
         }
@@ -570,7 +916,7 @@ mod tests {
     #[test]
     fn rejects_bad_routes() {
         assert!(route_error("").contains("no routes"));
-        assert!(route_error("[[route]]\npath = \"/\"").contains("one of `proxy` or `root`"));
+        assert!(route_error("[[route]]\npath = \"/\"").contains("one of `proxy`"));
         assert!(route_error("[[route]]\nproxy = \"http://a\"\nroot = \"/x\"").contains("not both"));
         assert!(route_error("[[route]]\npath = \"api\"\nproxy = \"http://a\"")
             .contains("start with '/'"));
@@ -583,6 +929,114 @@ mod tests {
             route_error("[[route]]\nroot = \"/x\"\nindex = \"../etc\"").contains("plain file name")
         );
         assert!(route_error("[[route]]\nproxy = \"http://a\"\nbogus = 1").contains("unknown field"));
+    }
+
+    #[test]
+    fn parses_load_balanced_route() {
+        let cfg = Config::from_toml(
+            r#"
+            [[route]]
+            upstreams = ["http://10.0.0.1:80", "http://10.0.0.2:80/base"]
+            balance = "least_conn"
+            max_fails = 5
+            fail_timeout_secs = 30
+
+            [route.health_check]
+            path = "/healthz"
+            interval_secs = 5
+            "#,
+        )
+        .unwrap();
+        let RouteAction::Proxy(p) = cfg.routes[0].action(0).unwrap() else { panic!() };
+        assert_eq!(p.upstreams.len(), 2);
+        assert_eq!(p.balance, Balance::LeastConn);
+        assert_eq!(p.max_fails, 5);
+        assert_eq!(p.fail_timeout, Duration::from_secs(30));
+        let hc = p.health_check.unwrap();
+        assert_eq!(hc.path, "/healthz");
+        assert_eq!(hc.interval(), Duration::from_secs(5));
+        assert_eq!(hc.timeout(), Duration::from_secs(2));
+        assert_eq!((hc.unhealthy_threshold, hc.healthy_threshold), (2, 1));
+
+        let lb =
+            |extra: &str| format!("[[route]]\nupstreams = [\"http://a\", \"http://b\"]\n{extra}");
+        assert!(route_error("[[route]]\nupstreams = []").contains("at least one URL"));
+        assert!(route_error("[[route]]\nupstreams = [\"http://a\", \"http://a\"]")
+            .contains("listed twice"));
+        assert!(route_error("[[route]]\nproxy = \"http://a\"\nupstreams = [\"http://b\"]")
+            .contains("not both"));
+        assert!(route_error(&lb("balance = \"random\"")).contains("unknown variant"));
+        assert!(route_error(&lb("[route.health_check]\npath = \"x\"")).contains("must start with"));
+        assert!(route_error(&lb("[route.health_check]\npath = \"/\"\ninterval_secs = 0"))
+            .contains("greater than 0"));
+        assert!(route_error("[[route]]\nroot = \"/x\"\nbalance = \"ip_hash\"")
+            .contains("only apply to proxy routes"));
+    }
+
+    #[test]
+    fn parses_rate_limit() {
+        let cfg = Config::from_toml(
+            "[[route]]\nroot = \".\"\n[route.rate_limit]\nrequests_per_second = 2.5\n",
+        )
+        .unwrap();
+        let rl = cfg.routes[0].rate_limit.as_ref().unwrap();
+        assert_eq!(rl.burst(), 5);
+        assert_eq!(rl.max_clients, 100_000);
+        let small = RateLimitConfig { requests_per_second: 0.1, burst: None, max_clients: 1 };
+        assert_eq!(small.burst(), 1);
+        let rl = |body: &str| format!("[[route]]\nroot = \".\"\n[route.rate_limit]\n{body}\n");
+        assert!(route_error(&rl("requests_per_second = 0")).contains("greater than 0"));
+        assert!(route_error(&rl("requests_per_second = 1\nburst = 0")).contains("at least 1"));
+        assert!(route_error(&rl("burst = 3")).contains("requests_per_second"));
+    }
+
+    #[test]
+    fn parses_metrics() {
+        let base = "[[route]]\nroot = \".\"\n";
+        assert!(Config::from_toml(base).unwrap().metrics.is_none());
+        let m = Config::from_toml(&format!("{base}[metrics]\n")).unwrap().metrics.unwrap();
+        assert_eq!(m.listen, default_metrics_listen());
+        assert_eq!(m.path, "/metrics");
+        assert!(route_error(&format!("{base}[metrics]\npath = \"m\"\n")).contains("start with"));
+        assert!(route_error(&format!(
+            "[server]\nlisten = \"127.0.0.1:9100\"\n{base}[metrics]\nlisten = \"127.0.0.1:9100\"\n"
+        ))
+        .contains("already used"));
+    }
+
+    #[test]
+    fn parses_acme() {
+        let tls = |acme: &str, cert: &str| {
+            format!(
+                "[[route]]\nroot = \".\"\n[tls]\nlisten = \"127.0.0.1:8443\"\n{acme}\n[[tls.cert]]\n{cert}\n"
+            )
+        };
+        let acme =
+            "[tls.acme]\nagree_tos = true\nemail = \"me@example.com\"\ncache_dir = \"/tmp/acme\"";
+        let cfg =
+            Config::from_toml(&tls(acme, "domains = [\"Example.com\"]\nacme = true")).unwrap();
+        let t = cfg.tls.unwrap();
+        let a = t.acme.unwrap();
+        assert_eq!(a.directory_url(), "https://acme-v02.api.letsencrypt.org/directory");
+        assert_eq!(a.cert_dir("Example.com"), PathBuf::from("/tmp/acme/example.com"));
+        assert!(t.certs[0].acme && t.certs[0].cert.is_none());
+
+        assert!(route_error(&tls("", "domains = [\"a.test\"]\nacme = true"))
+            .contains("needs a [tls.acme]"));
+        assert!(route_error(&tls(
+            "[tls.acme]\nagree_tos = false",
+            "domains = [\"a.test\"]\nacme = true"
+        ))
+        .contains("agree_tos"));
+        assert!(route_error(&tls(acme, "domains = [\"*.a.test\"]\nacme = true")).contains("DNS-01"));
+        assert!(route_error(&tls(acme, "domains = [\"a.test\"]\nacme = true\ncert = \"c\""))
+            .contains("remove `cert`"));
+        assert!(route_error(&tls(acme, "domains = [\"a.test\"]")).contains("or `acme = true`"));
+        assert!(route_error(&tls(
+            "[tls.acme]\nagree_tos = true\ndirectory = \"http://insecure\"",
+            "domains = [\"a.test\"]\nacme = true"
+        ))
+        .contains("https://"));
     }
 
     #[test]

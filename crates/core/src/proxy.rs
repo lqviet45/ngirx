@@ -11,7 +11,6 @@ use std::time::Duration;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Uri};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -56,6 +55,16 @@ pub enum ProxyError {
 }
 
 impl ProxyError {
+    /// True when the request never reached the upstream (connection refused,
+    /// reset during connect, DNS failure), so retrying elsewhere is safe.
+    pub fn is_connect(&self) -> bool {
+        match self {
+            Self::Upstream(e) => e.is_connect(),
+            Self::Connect(_) => true,
+            _ => false,
+        }
+    }
+
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
@@ -80,7 +89,7 @@ impl std::fmt::Display for ProxyError {
 /// A pooled HTTP/1.1 client shared by every proxy route.
 #[derive(Clone)]
 pub struct Proxy {
-    client: Client<HttpConnector, Incoming>,
+    client: Client<HttpConnector, Body>,
 }
 
 impl Default for Proxy {
@@ -105,7 +114,7 @@ impl Proxy {
     /// router) as the request path.
     pub async fn forward(
         &self,
-        mut req: Request<Incoming>,
+        mut req: Request<Body>,
         upstream: &Uri,
         path: &str,
         preserve_host: bool,
@@ -179,10 +188,7 @@ fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
 
 /// Sends an upgrade request on a fresh upstream connection. On `101` the
 /// client and upstream connections are joined in a background task.
-async fn forward_upgrade(
-    mut req: Request<Incoming>,
-    uri: Uri,
-) -> Result<Response<Body>, ProxyError> {
+async fn forward_upgrade(mut req: Request<Body>, uri: Uri) -> Result<Response<Body>, ProxyError> {
     let authority = uri.authority().cloned().ok_or_else(|| {
         ProxyError::Connect(std::io::Error::other("upstream URI has no authority"))
     })?;

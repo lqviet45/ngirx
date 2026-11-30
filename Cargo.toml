@@ -5,7 +5,7 @@ members = ["crates/core", "crates/config", "crates/tls", "crates/cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/lqviet45/ngirx"
 homepage = "https://github.com/lqviet45/ngirx"
@@ -43,6 +43,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
+serde_json = "1"
 
 [profile.release]
 lto = "thin"

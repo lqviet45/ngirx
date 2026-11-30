@@ -35,6 +35,9 @@ port and serve a static site"*, where we want:
 - **HTTPS** (rustls, TLS 1.2 / 1.3) on a second listener, with **SNI**:
   several certificates per listener, exact or `*.example.com` names, and a
   default certificate for clients without a matching name *(v0.2)*
+- **Automatic certificates** via ACME (Let's Encrypt or another CA) with
+  the HTTP-01 challenge, renewed in the background and swapped in without a
+  restart *(v0.3)*
 - **HTTP/2** for clients over TLS, negotiated with ALPN (`h2`, falling back
   to `http/1.1`), with a per-connection stream limit to bound memory *(v0.2)*
 - Routing by **host** (exact or `*.example.com`) and **path prefix**
@@ -43,6 +46,14 @@ port and serve a static site"*, where we want:
   `X-Forwarded-For` / `-Proto` / `-Host`, hop-by-hop header stripping,
   optional prefix stripping, `Host` preservation and per-route timeouts
   (502 / 504 on failure)
+- **Load balancing** across several upstreams (`round_robin`, `least_conn`,
+  `ip_hash`) with passive failure detection, one automatic retry for
+  bodyless `GET`/`HEAD`/`OPTIONS`, and optional active health checks *(v0.3)*
+- **Rate limiting** per route and client IP (token bucket, `429` with
+  `Retry-After`), with bounded memory *(v0.3)*
+- **Prometheus metrics** on a separate listener: requests by route and
+  status class, latency histograms, upstream health, connections, reloads,
+  memory *(v0.3)*
 - **Static files** with index files, directory redirects, MIME types,
   `Last-Modified` / `If-Modified-Since`, `HEAD`, and path traversal +
   symlink-escape protection
@@ -103,6 +114,105 @@ root = "/var/www/html"
 index = "index.html"
 ```
 
+### Load balancing
+
+```toml
+[[route]]
+host = "api.example.com"
+upstreams = ["http://10.0.0.11:3000", "http://10.0.0.12:3000", "http://10.0.0.13:3000"]
+balance = "least_conn"        # round_robin (default) | least_conn | ip_hash
+max_fails = 3                 # connect errors / timeouts in a row ...
+fail_timeout_secs = 10        # ... take an upstream out for this long
+
+[route.health_check]          # optional
+path = "/healthz"             # 2xx or 3xx = healthy
+interval_secs = 10
+timeout_secs = 2
+unhealthy_threshold = 2       # failed checks in a row before "down"
+healthy_threshold = 1         # passed checks in a row before "up" again
+```
+
+- `round_robin` takes turns; `least_conn` picks the upstream with the fewest
+  requests waiting for a response head; `ip_hash` keeps a client IP on the
+  same upstream while it is up (and moves it while it is down).
+- **Passive checks** are always on: `max_fails` connect errors or timeouts
+  in a row take an upstream out of rotation for `fail_timeout_secs`. HTTP
+  error statuses (500, 503...) do not count.
+- **Retry**: when an upstream cannot be connected to, a `GET`, `HEAD` or
+  `OPTIONS` without a body is sent once to another upstream. Other requests
+  are never replayed, because they may not be safe to repeat.
+- **Active checks** (`[route.health_check]`) send `GET <path>` to every
+  upstream on their own schedule; an upstream that fails them gets no
+  traffic until it passes again.
+- If every upstream is down, requests are still spread over all of them
+  rather than failing outright.
+- Health state starts fresh (everything up) after a config reload.
+
+### Rate limiting
+
+```toml
+[[route]]
+path = "/login"
+proxy = "http://127.0.0.1:3000"
+
+[route.rate_limit]
+requests_per_second = 1     # sustained rate per client (fractions allowed)
+burst = 5                   # requests allowed at once (default: 2 x rate)
+max_clients = 100000        # clients tracked for this route (default)
+```
+
+Each client gets a token bucket per route: up to `burst` requests at once,
+refilled at `requests_per_second`. A request without a token gets
+`429 Too Many Requests` with `Retry-After` and never reaches the upstream
+or the disk. Clients are identified by the TCP peer address; IPv6
+addresses are grouped by /64. Memory is bounded by `max_clients`: idle
+clients (whose bucket is full again) are forgotten first. Buckets start
+fresh after a config reload.
+
+> If NgirX sits behind a CDN or another proxy, every request comes from
+> that proxy's addresses and they share one bucket. Trusting
+> `X-Forwarded-For` from known proxies is planned.
+
+### Metrics
+
+```toml
+[metrics]
+listen = "127.0.0.1:9090"   # default; keep it private, there is no auth
+path = "/metrics"           # default
+```
+
+Prometheus text format, served on its own listener so it is never exposed
+on the public ports:
+
+| Metric | Type | Labels |
+|---|---|---|
+| `ngirx_http_requests_total` | counter | `route`, `code` (`2xx`...) |
+| `ngirx_http_request_duration_seconds` | histogram | `route` (time to response head) |
+| `ngirx_rate_limited_total` | counter | `route` |
+| `ngirx_upstream_up` | gauge | `route`, `upstream` |
+| `ngirx_upstream_active_requests` | gauge | `route`, `upstream` |
+| `ngirx_upstream_requests_total` | counter | `route`, `upstream` |
+| `ngirx_upstream_failures_total` | counter | `route`, `upstream` |
+| `ngirx_connections_accepted_total` | counter | `listener` (`http`, `https`) |
+| `ngirx_connections_open` | gauge | |
+| `ngirx_tls_handshake_failures_total` | counter | |
+| `ngirx_config_reloads_total` | counter | `result` (`ok`, `error`) |
+| `ngirx_build_info`, `ngirx_start_time_seconds` | gauge | `version` |
+| `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_open_fds` | gauge | (Linux) |
+
+`route` is the route label (`host/path`, `*` for any host); requests that
+match no route use `route="-"`. Route counters continue across reloads;
+upstream counters restart with the new config. Changing `metrics.listen`
+needs a restart.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: ngirx
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+```
+
 ### HTTPS and HTTP/2
 
 Add a `[tls]` section to open an HTTPS listener next to `server.listen`.
@@ -136,8 +246,8 @@ key = "/etc/ngirx/apps/privkey.pem"
 - Proxied requests from HTTPS clients get `X-Forwarded-Proto: https`.
   Upstreams are always reached over HTTP/1.1, also for HTTP/2 clients.
 - HTTP/2 is only offered over TLS (no cleartext `h2c`).
-- Certificates are read at startup; restart NgirX after renewing them
-  (hot reload and ACME are on the roadmap).
+- Certificates from files are read at startup and on reload (`SIGHUP`);
+  automatic ones (below) are swapped in as soon as they are issued.
 
 | Key | Default | Description |
 |---|---|---|
@@ -146,8 +256,9 @@ key = "/etc/ngirx/apps/privkey.pem"
 | `tls.http2_max_concurrent_streams` | `100` | Max parallel requests per HTTP/2 connection |
 | `tls.handshake_timeout_secs` | `10` | Drop clients that do not finish the handshake in time |
 | `tls.cert[].domains` | — (required) | SNI names: exact or `*.suffix` |
-| `tls.cert[].cert` | — (required) | PEM certificate chain, leaf first |
-| `tls.cert[].key` | — (required) | PEM private key (PKCS#8, PKCS#1 or SEC1) |
+| `tls.cert[].cert` | — | PEM certificate chain, leaf first (required unless `acme = true`) |
+| `tls.cert[].key` | — | PEM private key, PKCS#8 / PKCS#1 / SEC1 (required unless `acme = true`) |
+| `tls.cert[].acme` | `false` | Obtain and renew this certificate automatically |
 | `tls.cert[].default` | `false` | Use for clients whose SNI matches nothing |
 
 ### Route matching
@@ -165,12 +276,60 @@ key = "/etc/ngirx/apps/privkey.pem"
 |---|---|---|---|
 | `host` | all | any | Exact host or `*.suffix` |
 | `path` | all | `/` | Path prefix |
-| `proxy` | proxy | — | Upstream base URL (`http://` only in v0.1); a path like `/v1` is prepended |
+| `proxy` | proxy | — | Upstream base URL (`http://` only); a path like `/v1` is prepended |
+| `upstreams` | proxy | — | Several upstream base URLs, instead of `proxy` (see [Load balancing](#load-balancing)) |
+| `balance` | proxy | `round_robin` | `round_robin`, `least_conn` or `ip_hash` |
+| `max_fails` | proxy | `3` | Failed attempts in a row before an upstream is skipped (`0` = never) |
+| `fail_timeout_secs` | proxy | `10` | How long a failed upstream is skipped |
+| `rate_limit` | all | — | Per-client limit table, see [Rate limiting](#rate-limiting) |
 | `strip_prefix` | all | `false` | Remove `path` before forwarding / file lookup |
 | `preserve_host` | proxy | `false` | Send the client's `Host` instead of the upstream's |
 | `timeout_secs` | proxy | `60` | Time to wait for the upstream response head |
 | `root` | static | — | Directory to serve |
 | `index` | static | `index.html` | File served for directory requests |
+
+### Automatic certificates (ACME)
+
+```toml
+[server]
+listen = "0.0.0.0:80"            # the CA connects here (HTTP-01)
+
+[tls]
+listen = "0.0.0.0:443"
+
+[tls.acme]
+agree_tos = true                 # accept the CA's terms of service
+email = "admin@example.com"      # expiry / policy mails (recommended)
+directory = "letsencrypt"        # or "letsencrypt-staging", or a URL
+cache_dir = "/var/lib/ngirx/acme"
+
+[[tls.cert]]
+domains = ["example.com", "www.example.com"]
+acme = true
+default = true
+
+[[tls.cert]]                     # file based certificates still work
+domains = ["*.internal.example.com"]
+cert = "/etc/ngirx/internal/fullchain.pem"
+key = "/etc/ngirx/internal/privkey.pem"
+```
+
+- NgirX answers the CA's HTTP-01 challenges on `server.listen`, so every
+  domain must resolve to this server and port 80 must reach that listener.
+  Challenge requests are answered before routing, on any host.
+- Until the first certificate arrives, HTTPS uses a self-signed stand-in so
+  the listener can start. The issued certificate is swapped in without a
+  restart.
+- Certificates are renewed when less than a third of their lifetime is
+  left (about 30 days before expiry for 90-day certificates; short-lived
+  certificates are handled the same way). Checks run twice a day; failed
+  orders are retried with back-off up to 6 hours.
+- `cache_dir` holds the account key (`account.json`) and one directory per
+  certificate (`fullchain.pem`, `privkey.pem`; keys are mode 0600). Keep it
+  across restarts: CAs rate-limit new certificates.
+- Test with `directory = "letsencrypt-staging"` first.
+- Wildcard certificates need the DNS-01 challenge, which is not supported
+  yet; use file-based certificates for those.
 
 ### Hot reload
 
@@ -263,10 +422,10 @@ Planned, roughly in priority order. Not built yet:
 - [x] Hot config reload (SIGHUP) without dropping connections *(v0.2)*
 - [x] WebSocket / `Upgrade` proxying *(v0.2)*
 - [x] Response compression: gzip, brotli *(v0.2)*; zstd later
-- [ ] Load balancing across multiple upstreams, health checks
-- [ ] Rate limiting
-- [ ] Automatic certificates via ACME (Let's Encrypt)
-- [ ] Prometheus metrics endpoint
+- [x] Load balancing across multiple upstreams, health checks *(v0.3)*
+- [x] Rate limiting per client IP *(v0.3)*; trusted `X-Forwarded-For` later
+- [x] Automatic certificates via ACME (Let's Encrypt), HTTP-01 *(v0.3)*; DNS-01 / TLS-ALPN-01 later
+- [x] Prometheus metrics endpoint *(v0.3)*
 - [ ] Range requests and ETags for static files
 
 Ideas and feedback are welcome in [issues](https://github.com/lqviet45/ngirx/issues).
