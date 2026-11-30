@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 ngirx-config.workspace = true
 ngirx-core.workspace = true
+ngirx-tls.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true

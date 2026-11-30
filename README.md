@@ -5,7 +5,7 @@
 [![CI](https://github.com/lqviet45/ngirx/actions/workflows/ci.yml/badge.svg)](https://github.com/lqviet45/ngirx/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-> **Status: early development (v0.1).** NgirX is usable for experiments and
+> **Status: early development (v0.2 in progress).** NgirX is usable for experiments and
 > small deployments, but it is not production hardened yet. Expect breaking
 > config changes before 1.0.
 
@@ -28,10 +28,15 @@ port and serve a static site"*, where we want:
   or JSON, ready for Loki, Vector, Elasticsearch, etc.
 - **A single static binary.** No modules to compile, no include trees.
 
-## Features (v0.1)
+## Features
 
 - HTTP/1.1 server with keep-alive, header read timeout and graceful shutdown
   (SIGTERM / Ctrl-C)
+- **HTTPS** (rustls, TLS 1.2 / 1.3) on a second listener, with **SNI**:
+  several certificates per listener, exact or `*.example.com` names, and a
+  default certificate for clients without a matching name *(v0.2)*
+- **HTTP/2** for clients over TLS, negotiated with ALPN (`h2`, falling back
+  to `http/1.1`), with a per-connection stream limit to bound memory *(v0.2)*
 - Routing by **host** (exact or `*.example.com`) and **path prefix**
   (segment aware, longest match wins)
 - **Reverse proxy** to HTTP/1.1 upstreams with connection pooling,
@@ -92,6 +97,53 @@ root = "/var/www/html"
 index = "index.html"
 ```
 
+### HTTPS and HTTP/2
+
+Add a `[tls]` section to open an HTTPS listener next to `server.listen`.
+Both listeners use the same routes.
+
+```toml
+[tls]
+listen = "0.0.0.0:443"
+http2 = true                     # offer h2 via ALPN (default true)
+http2_max_concurrent_streams = 100
+handshake_timeout_secs = 10
+
+[[tls.cert]]
+domains = ["example.com", "www.example.com"]
+cert = "/etc/letsencrypt/live/example.com/fullchain.pem"
+key = "/etc/letsencrypt/live/example.com/privkey.pem"
+default = true                   # served when SNI matches nothing
+
+[[tls.cert]]
+domains = ["*.apps.example.com"]
+cert = "/etc/ngirx/apps/fullchain.pem"
+key = "/etc/ngirx/apps/privkey.pem"
+```
+
+- The certificate is chosen from the client's SNI name: exact match first,
+  then a wildcard one label deep (`*.apps.example.com` covers
+  `a.apps.example.com`, not `a.b.apps.example.com`), then the `default`
+  certificate (or the first one if none is marked).
+- `ngirx check` loads every certificate and key and fails if a key does not
+  match its certificate, or a domain is listed twice.
+- Proxied requests from HTTPS clients get `X-Forwarded-Proto: https`.
+  Upstreams are always reached over HTTP/1.1, also for HTTP/2 clients.
+- HTTP/2 is only offered over TLS (no cleartext `h2c`).
+- Certificates are read at startup; restart NgirX after renewing them
+  (hot reload and ACME are on the roadmap).
+
+| Key | Default | Description |
+|---|---|---|
+| `tls.listen` | — (required) | Address for HTTPS |
+| `tls.http2` | `true` | Offer HTTP/2 via ALPN |
+| `tls.http2_max_concurrent_streams` | `100` | Max parallel requests per HTTP/2 connection |
+| `tls.handshake_timeout_secs` | `10` | Drop clients that do not finish the handshake in time |
+| `tls.cert[].domains` | — (required) | SNI names: exact or `*.suffix` |
+| `tls.cert[].cert` | — (required) | PEM certificate chain, leaf first |
+| `tls.cert[].key` | — (required) | PEM private key (PKCS#8, PKCS#1 or SEC1) |
+| `tls.cert[].default` | `false` | Use for clients whose SNI matches nothing |
+
 ### Route matching
 
 1. The most specific **host** that matches wins: exact name, then wildcard
@@ -116,7 +168,8 @@ index = "index.html"
 
 ### Access log fields
 
-`remote`, `method`, `host`, `path`, `status`, `bytes` (from `Content-Length`
+`remote`, `method`, `proto` (`HTTP/1.1` or `HTTP/2.0`), `scheme` (`http` or
+`https`), `host`, `path`, `status`, `bytes` (from `Content-Length`
 when known), `latency_us` (time until the response head is ready), `route`,
 `upstream`, `user_agent`.
 
@@ -127,14 +180,16 @@ when known), `latency_us` (time until the response head is ready), `route`,
 | [`crates/cli`](crates/cli) (`ngirx`) | Binary: argument parsing, logging, runtime, signals |
 | [`crates/core`](crates/core) (`ngirx-core`) | Server, router, proxy, static files |
 | [`crates/config`](crates/config) (`ngirx-config`) | TOML model and validation |
-| [`crates/tls`](crates/tls) (`ngirx-tls`) | rustls helpers (groundwork for TLS termination) |
+| [`crates/tls`](crates/tls) (`ngirx-tls`) | rustls server config, certificate loading, SNI resolver |
 
 ## Roadmap
 
 Planned, roughly in priority order. Not built yet:
 
-- [ ] TLS termination (rustls) and HTTPS upstreams
-- [ ] HTTP/2 (client side and upstream)
+- [x] TLS termination (rustls) with SNI *(v0.2)*
+- [x] HTTP/2 for clients via ALPN *(v0.2)*
+- [ ] HTTPS upstreams and HTTP/2 to upstreams
+- [ ] HTTP to HTTPS redirect
 - [ ] Hot config reload (SIGHUP) without dropping connections
 - [ ] WebSocket / `Upgrade` proxying
 - [ ] Response compression (gzip, brotli, zstd)

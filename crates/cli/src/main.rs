@@ -38,7 +38,16 @@ fn main() -> anyhow::Result<()> {
     match cli.command.unwrap_or(Command::Run) {
         Command::Check => {
             ngirx_core::router::Router::new(&config)?;
-            println!("{}: OK ({} routes)", cli.config.display(), config.routes.len());
+            if let Some(tls) = &config.tls {
+                ngirx_tls::server_config(tls).context("loading TLS certificates")?;
+            }
+            let certs = config.tls.as_ref().map_or(0, |t| t.certs.len());
+            println!(
+                "{}: OK ({} routes, {} TLS certificates)",
+                cli.config.display(),
+                config.routes.len(),
+                certs
+            );
             Ok(())
         }
         Command::Run => run(config),
@@ -57,8 +66,11 @@ fn run(config: Config) -> anyhow::Result<()> {
 
     rt.block_on(async move {
         let server = ngirx_core::Server::bind(&config).await?;
+        let tls_listen = server.tls_local_addr().transpose()?;
         tracing::info!(
             listen = %server.local_addr()?,
+            tls_listen = ?tls_listen,
+            http2 = config.tls.as_ref().is_some_and(|t| t.http2),
             routes = config.routes.len(),
             version = env!("CARGO_PKG_VERSION"),
             "ngirx started"
