@@ -18,6 +18,31 @@ format = "text"
 # One structured event per request on the `ngirx::access` target.
 access_log = true
 
+# Optional HTTPS listener. Uncomment and point at real certificate files.
+# The same routes are served on both listeners.
+#
+# [tls]
+# listen = "127.0.0.1:8443"
+# # Offer HTTP/2 via ALPN (h2, falling back to http/1.1).
+# http2 = true
+# # Max parallel requests per HTTP/2 connection; lower = less memory per client.
+# http2_max_concurrent_streams = 100
+# handshake_timeout_secs = 10
+#
+# # One table per certificate. The one matching the client's SNI name is used:
+# # exact name, then "*.parent" wildcard, then the `default = true` cert
+# # (or the first one).
+# [[tls.cert]]
+# domains = ["example.com", "www.example.com"]
+# cert = "/etc/letsencrypt/live/example.com/fullchain.pem"
+# key = "/etc/letsencrypt/live/example.com/privkey.pem"
+# default = true
+#
+# [[tls.cert]]
+# domains = ["*.apps.example.com"]
+# cert = "/etc/ngirx/apps/fullchain.pem"
+# key = "/etc/ngirx/apps/privkey.pem"
+
 # Routes: the most specific matching `host` wins first, then the longest
 # matching `path` prefix inside that host. Omit `host` to match any host.
 
