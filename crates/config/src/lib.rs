@@ -58,6 +58,9 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub log: LogConfig,
+    /// Response compression (gzip / brotli). Off by default.
+    #[serde(default)]
+    pub compression: CompressionConfig,
     /// Optional TLS (HTTPS) listener. When absent only plain HTTP is served.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
@@ -228,6 +231,76 @@ fn default_h2_streams() -> u32 {
 
 fn default_handshake_timeout() -> u64 {
     10
+}
+
+/// On-the-fly response compression.
+///
+/// Applies to responses whose `Content-Type` is text-like (HTML, CSS, JS,
+/// JSON, XML, SVG, plain text, wasm) and that are not already encoded.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompressionConfig {
+    /// Turn compression on. Default `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Offer gzip. Default `true`.
+    #[serde(default = "default_true")]
+    pub gzip: bool,
+    /// Offer brotli (preferred over gzip when the client accepts both).
+    /// Default `true`.
+    #[serde(default = "default_true")]
+    pub brotli: bool,
+    /// Skip responses with a known `Content-Length` below this many bytes.
+    /// Default 1024.
+    #[serde(default = "default_min_length")]
+    pub min_length: u64,
+    /// gzip level 1-9. Default 5.
+    #[serde(default = "default_gzip_level")]
+    pub gzip_level: u32,
+    /// brotli quality 0-11. Default 4 (fast; higher costs a lot of CPU).
+    #[serde(default = "default_brotli_quality")]
+    pub brotli_quality: u32,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            gzip: true,
+            brotli: true,
+            min_length: default_min_length(),
+            gzip_level: default_gzip_level(),
+            brotli_quality: default_brotli_quality(),
+        }
+    }
+}
+
+impl CompressionConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let err = |m: &str| Err(ConfigError::Invalid(format!("compression: {m}")));
+        if !(1..=9).contains(&self.gzip_level) {
+            return err("gzip_level must be between 1 and 9");
+        }
+        if self.brotli_quality > 11 {
+            return err("brotli_quality must be between 0 and 11");
+        }
+        if self.enabled && !self.gzip && !self.brotli {
+            return err("enabled, but both gzip and brotli are off");
+        }
+        Ok(())
+    }
+}
+
+fn default_min_length() -> u64 {
+    1024
+}
+
+fn default_gzip_level() -> u32 {
+    5
+}
+
+fn default_brotli_quality() -> u32 {
+    4
 }
 
 /// Logging settings.
@@ -423,6 +496,7 @@ impl Config {
         if let Some(tls) = &self.tls {
             tls.validate(self.server.listen)?;
         }
+        self.compression.validate()?;
         Ok(())
     }
 }
@@ -565,6 +639,26 @@ mod tests {
         let same_port =
             "[server]\nlisten = \"127.0.0.1:8443\"\n".to_owned() + &cert("domains = [\"a.test\"]");
         assert!(route_error(&same_port).contains("same as server.listen"));
+    }
+
+    #[test]
+    fn parses_compression() {
+        let base = "[[route]]\nroot = \".\"\n";
+        let cfg = Config::from_toml(base).unwrap();
+        assert!(!cfg.compression.enabled);
+        let cfg = Config::from_toml(&format!(
+            "{base}[compression]\nenabled = true\nbrotli = false\nmin_length = 10\n"
+        ))
+        .unwrap();
+        assert!(cfg.compression.enabled && cfg.compression.gzip && !cfg.compression.brotli);
+        assert_eq!(cfg.compression.min_length, 10);
+        assert!(
+            route_error(&format!("{base}[compression]\ngzip_level = 0\n")).contains("gzip_level")
+        );
+        assert!(route_error(&format!(
+            "{base}[compression]\nenabled = true\ngzip = false\nbrotli = false\n"
+        ))
+        .contains("both gzip and brotli"));
     }
 
     #[test]

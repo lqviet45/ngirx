@@ -2,6 +2,7 @@
 //! access logging, on top of `tokio` and `hyper`.
 
 pub mod body;
+pub mod compress;
 pub mod proxy;
 pub mod router;
 pub mod server;
