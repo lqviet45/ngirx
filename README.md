@@ -35,6 +35,9 @@ port and serve a static site"*, where we want:
 - **HTTPS** (rustls, TLS 1.2 / 1.3) on a second listener, with **SNI**:
   several certificates per listener, exact or `*.example.com` names, and a
   default certificate for clients without a matching name *(v0.2)*
+- **Automatic certificates** via ACME (Let's Encrypt or another CA) with
+  the HTTP-01 challenge, renewed in the background and swapped in without a
+  restart *(v0.3)*
 - **HTTP/2** for clients over TLS, negotiated with ALPN (`h2`, falling back
   to `http/1.1`), with a per-connection stream limit to bound memory *(v0.2)*
 - Routing by **host** (exact or `*.example.com`) and **path prefix**
@@ -243,8 +246,8 @@ key = "/etc/ngirx/apps/privkey.pem"
 - Proxied requests from HTTPS clients get `X-Forwarded-Proto: https`.
   Upstreams are always reached over HTTP/1.1, also for HTTP/2 clients.
 - HTTP/2 is only offered over TLS (no cleartext `h2c`).
-- Certificates are read at startup; restart NgirX after renewing them
-  (hot reload and ACME are on the roadmap).
+- Certificates from files are read at startup and on reload (`SIGHUP`);
+  automatic ones (below) are swapped in as soon as they are issued.
 
 | Key | Default | Description |
 |---|---|---|
@@ -253,8 +256,9 @@ key = "/etc/ngirx/apps/privkey.pem"
 | `tls.http2_max_concurrent_streams` | `100` | Max parallel requests per HTTP/2 connection |
 | `tls.handshake_timeout_secs` | `10` | Drop clients that do not finish the handshake in time |
 | `tls.cert[].domains` | — (required) | SNI names: exact or `*.suffix` |
-| `tls.cert[].cert` | — (required) | PEM certificate chain, leaf first |
-| `tls.cert[].key` | — (required) | PEM private key (PKCS#8, PKCS#1 or SEC1) |
+| `tls.cert[].cert` | — | PEM certificate chain, leaf first (required unless `acme = true`) |
+| `tls.cert[].key` | — | PEM private key, PKCS#8 / PKCS#1 / SEC1 (required unless `acme = true`) |
+| `tls.cert[].acme` | `false` | Obtain and renew this certificate automatically |
 | `tls.cert[].default` | `false` | Use for clients whose SNI matches nothing |
 
 ### Route matching
@@ -283,6 +287,49 @@ key = "/etc/ngirx/apps/privkey.pem"
 | `timeout_secs` | proxy | `60` | Time to wait for the upstream response head |
 | `root` | static | — | Directory to serve |
 | `index` | static | `index.html` | File served for directory requests |
+
+### Automatic certificates (ACME)
+
+```toml
+[server]
+listen = "0.0.0.0:80"            # the CA connects here (HTTP-01)
+
+[tls]
+listen = "0.0.0.0:443"
+
+[tls.acme]
+agree_tos = true                 # accept the CA's terms of service
+email = "admin@example.com"      # expiry / policy mails (recommended)
+directory = "letsencrypt"        # or "letsencrypt-staging", or a URL
+cache_dir = "/var/lib/ngirx/acme"
+
+[[tls.cert]]
+domains = ["example.com", "www.example.com"]
+acme = true
+default = true
+
+[[tls.cert]]                     # file based certificates still work
+domains = ["*.internal.example.com"]
+cert = "/etc/ngirx/internal/fullchain.pem"
+key = "/etc/ngirx/internal/privkey.pem"
+```
+
+- NgirX answers the CA's HTTP-01 challenges on `server.listen`, so every
+  domain must resolve to this server and port 80 must reach that listener.
+  Challenge requests are answered before routing, on any host.
+- Until the first certificate arrives, HTTPS uses a self-signed stand-in so
+  the listener can start. The issued certificate is swapped in without a
+  restart.
+- Certificates are renewed when less than a third of their lifetime is
+  left (about 30 days before expiry for 90-day certificates; short-lived
+  certificates are handled the same way). Checks run twice a day; failed
+  orders are retried with back-off up to 6 hours.
+- `cache_dir` holds the account key (`account.json`) and one directory per
+  certificate (`fullchain.pem`, `privkey.pem`; keys are mode 0600). Keep it
+  across restarts: CAs rate-limit new certificates.
+- Test with `directory = "letsencrypt-staging"` first.
+- Wildcard certificates need the DNS-01 challenge, which is not supported
+  yet; use file-based certificates for those.
 
 ### Hot reload
 
@@ -377,7 +424,7 @@ Planned, roughly in priority order. Not built yet:
 - [x] Response compression: gzip, brotli *(v0.2)*; zstd later
 - [x] Load balancing across multiple upstreams, health checks *(v0.3)*
 - [x] Rate limiting per client IP *(v0.3)*; trusted `X-Forwarded-For` later
-- [ ] Automatic certificates via ACME (Let's Encrypt)
+- [x] Automatic certificates via ACME (Let's Encrypt), HTTP-01 *(v0.3)*; DNS-01 / TLS-ALPN-01 later
 - [x] Prometheus metrics endpoint *(v0.3)*
 - [ ] Range requests and ETags for static files
 

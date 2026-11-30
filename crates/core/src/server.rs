@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -16,7 +16,8 @@ use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use ngirx_config::{CompressionConfig, Config, ConfigError, RouteAction};
+use ngirx_config::{CompressionConfig, Config, ConfigError, RouteAction, TlsConfig};
+use ngirx_tls::acme::{self, Challenges};
 use ngirx_tls::TlsError;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -72,13 +73,17 @@ impl Drop for State {
 struct TlsState {
     acceptor: TlsAcceptor,
     handshake_timeout: Duration,
+    /// The config this state was built from, to rebuild it when ACME
+    /// writes new certificate files.
+    config: TlsConfig,
 }
 
 impl TlsState {
-    fn new(tls: &ngirx_config::TlsConfig) -> Result<Self, TlsError> {
+    fn new(tls: &TlsConfig) -> Result<Self, TlsError> {
         Ok(Self {
             acceptor: TlsAcceptor::from(ngirx_tls::server_config(tls)?),
             handshake_timeout: tls.handshake_timeout(),
+            config: tls.clone(),
         })
     }
 }
@@ -120,6 +125,42 @@ struct Shared {
     metrics: Arc<Metrics>,
     /// Every connection task; its length is the open connection count.
     tasks: TaskTracker,
+    /// Pending ACME HTTP-01 challenge answers.
+    acme_challenges: Arc<Challenges>,
+    /// Stops the running ACME manager (restarted on every reload).
+    acme_stop: Mutex<Option<CancellationToken>>,
+}
+
+/// (Re)starts the ACME manager for `tls`, stopping the previous one.
+fn start_acme(shared: &Arc<Shared>, tls: Option<&TlsConfig>) {
+    let mut slot = shared.acme_stop.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(old) = slot.take() {
+        old.cancel();
+    }
+    let Some(tls) = tls.filter(|t| t.acme.is_some() && t.certs.iter().any(|c| c.acme)) else {
+        return;
+    };
+    if shared.fixed.listen.port() != 80 {
+        tracing::warn!(
+            listen = %shared.fixed.listen,
+            "ACME HTTP-01 needs port 80: make sure it reaches server.listen"
+        );
+    }
+    let stop = CancellationToken::new();
+    *slot = Some(stop.clone());
+    let weak = Arc::downgrade(shared);
+    let on_update = move || {
+        let Some(shared) = weak.upgrade() else { return };
+        let Some(current) = shared.tls.load_full() else { return };
+        match TlsState::new(&current.config) {
+            Ok(state) => {
+                shared.tls.store(Some(Arc::new(state)));
+                tracing::info!("TLS certificates reloaded after ACME update");
+            }
+            Err(e) => tracing::error!(error = %e, "could not load the new ACME certificate"),
+        }
+    };
+    tokio::spawn(acme::run(tls.clone(), shared.acme_challenges.clone(), on_update, stop));
 }
 
 /// How the client reached us; used for `X-Forwarded-Proto`.
@@ -259,6 +300,7 @@ impl Reloader {
         }
         self.shared.state.store(Arc::new(state));
         self.shared.tls.store(tls);
+        start_acme(&self.shared, config.tls.as_ref());
         Ok(())
     }
 }
@@ -288,19 +330,18 @@ impl Server {
             Some(addr) => Some(bind_listener(addr).map_err(|e| BindError::Io(addr, e))?),
             None => None,
         };
-        Ok(Self {
-            listener,
-            tls_listener,
-            metrics_listener,
-            shared: Arc::new(Shared {
-                state: ArcSwap::from_pointee(state),
-                tls: ArcSwapOption::new(tls),
-                proxy: Proxy::new(),
-                fixed,
-                metrics,
-                tasks: TaskTracker::new(),
-            }),
-        })
+        let shared = Arc::new(Shared {
+            state: ArcSwap::from_pointee(state),
+            tls: ArcSwapOption::new(tls),
+            proxy: Proxy::new(),
+            fixed,
+            metrics,
+            tasks: TaskTracker::new(),
+            acme_challenges: Arc::default(),
+            acme_stop: Mutex::new(None),
+        });
+        start_acme(&shared, config.tls.as_ref());
+        Ok(Self { listener, tls_listener, metrics_listener, shared })
     }
 
     /// Address of the plain HTTP listener.
@@ -316,6 +357,12 @@ impl Server {
     /// Address of the HTTPS listener, if TLS is configured.
     pub fn tls_local_addr(&self) -> Option<std::io::Result<SocketAddr>> {
         self.tls_listener.as_ref().map(TcpListener::local_addr)
+    }
+
+    /// The HTTP-01 challenge answers served under
+    /// `/.well-known/acme-challenge/` on the plain listener.
+    pub fn acme_challenges(&self) -> Arc<Challenges> {
+        self.shared.acme_challenges.clone()
     }
 
     /// A handle for applying new configs while the server runs.
@@ -541,6 +588,15 @@ async fn handle(
     scheme: Scheme,
 ) -> Result<Response<Body>, Infallible> {
     let start = Instant::now();
+    if scheme == Scheme::Http && req.uri().path().starts_with(acme::CHALLENGE_PREFIX) {
+        if let Some(key_auth) = shared.acme_challenges.answer(req.uri().path()) {
+            tracing::info!(%remote, path = req.uri().path(), "answering ACME challenge");
+            let mut res = Response::new(body::full(key_auth));
+            res.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            return Ok(res);
+        }
+    }
     let state = shared.state.load_full();
     let method = req.method().clone();
     let version = req.version();

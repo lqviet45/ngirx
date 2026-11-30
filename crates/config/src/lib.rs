@@ -147,6 +147,56 @@ pub struct TlsConfig {
     /// Certificates, one table per certificate/key pair.
     #[serde(default, rename = "cert")]
     pub certs: Vec<CertConfig>,
+    /// Automatic certificates (Let's Encrypt or another ACME CA).
+    #[serde(default)]
+    pub acme: Option<AcmeConfig>,
+}
+
+/// `[tls.acme]`: automatic certificates with the HTTP-01 challenge.
+///
+/// The CA connects to port 80 of every domain, so the plain HTTP listener
+/// (`server.listen`) must be reachable on port 80 from the internet.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeConfig {
+    /// You must accept the CA's terms of service (for Let's Encrypt:
+    /// <https://letsencrypt.org/repository/>).
+    pub agree_tos: bool,
+    /// Contact address for expiry and policy mails. Recommended.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// `letsencrypt` (default), `letsencrypt-staging`, or a directory URL.
+    #[serde(default = "default_acme_directory")]
+    pub directory: String,
+    /// Where the account key and certificates are stored. Must persist
+    /// across restarts (CAs rate-limit new certificates).
+    #[serde(default = "default_acme_cache_dir")]
+    pub cache_dir: PathBuf,
+}
+
+impl AcmeConfig {
+    /// The ACME directory URL.
+    pub fn directory_url(&self) -> &str {
+        match self.directory.as_str() {
+            "letsencrypt" => "https://acme-v02.api.letsencrypt.org/directory",
+            "letsencrypt-staging" => "https://acme-staging-v02.api.letsencrypt.org/directory",
+            url => url,
+        }
+    }
+
+    /// Directory holding the files for the certificate whose first domain
+    /// is `first_domain`.
+    pub fn cert_dir(&self, first_domain: &str) -> PathBuf {
+        self.cache_dir.join(first_domain.trim().to_ascii_lowercase())
+    }
+}
+
+fn default_acme_directory() -> String {
+    "letsencrypt".to_owned()
+}
+
+fn default_acme_cache_dir() -> PathBuf {
+    PathBuf::from("/var/lib/ngirx/acme")
 }
 
 impl TlsConfig {
@@ -178,9 +228,46 @@ impl TlsConfig {
             return err("only one [[tls.cert]] may set `default = true`".into());
         }
         let mut seen = std::collections::HashMap::new();
+        if let Some(acme) = &self.acme {
+            if !acme.agree_tos {
+                return err(
+                    "acme: set `agree_tos = true` to accept the CA's terms of service".into()
+                );
+            }
+            let url = acme.directory_url();
+            if !url.starts_with("https://") {
+                return err(format!(
+                    "acme.directory {:?} must be letsencrypt, letsencrypt-staging or an https:// URL",
+                    acme.directory
+                ));
+            }
+            if let Some(email) = &acme.email {
+                if !email.contains('@') || email.contains(char::is_whitespace) {
+                    return err(format!("acme.email {email:?} is not an email address"));
+                }
+            }
+        }
         for (i, cert) in self.certs.iter().enumerate() {
             if cert.domains.is_empty() {
                 return err(format!("cert #{i}: `domains` must list at least one name"));
+            }
+            if cert.acme {
+                if self.acme.is_none() {
+                    return err(format!("cert #{i}: `acme = true` needs a [tls.acme] section"));
+                }
+                if cert.cert.is_some() || cert.key.is_some() {
+                    return err(format!(
+                        "cert #{i}: `acme = true` certificates are managed in acme.cache_dir; \
+                         remove `cert` and `key`"
+                    ));
+                }
+                if cert.domains.iter().any(|d| d.trim().starts_with('*')) {
+                    return err(format!(
+                        "cert #{i}: wildcard domains need the DNS-01 challenge, which is not supported yet"
+                    ));
+                }
+            } else if cert.cert.is_none() || cert.key.is_none() {
+                return err(format!("cert #{i}: set `cert` and `key`, or `acme = true`"));
             }
             for domain in &cert.domains {
                 let name = domain.trim().to_ascii_lowercase();
@@ -209,9 +296,17 @@ pub struct CertConfig {
     /// or a leading wildcard (`*.example.com`, one label deep).
     pub domains: Vec<String>,
     /// PEM file with the certificate chain, leaf first (e.g. `fullchain.pem`).
-    pub cert: PathBuf,
+    /// Required unless `acme = true`.
+    #[serde(default)]
+    pub cert: Option<PathBuf>,
     /// PEM file with the private key (PKCS#8, PKCS#1 or SEC1).
-    pub key: PathBuf,
+    /// Required unless `acme = true`.
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+    /// Obtain and renew this certificate automatically via ACME
+    /// (`[tls.acme]`). The files are kept in `tls.acme.cache_dir`.
+    #[serde(default)]
+    pub acme: bool,
     /// Serve this certificate when the client's SNI matches no domain.
     #[serde(default)]
     pub default: bool,
@@ -907,6 +1002,41 @@ mod tests {
             "[server]\nlisten = \"127.0.0.1:9100\"\n{base}[metrics]\nlisten = \"127.0.0.1:9100\"\n"
         ))
         .contains("already used"));
+    }
+
+    #[test]
+    fn parses_acme() {
+        let tls = |acme: &str, cert: &str| {
+            format!(
+                "[[route]]\nroot = \".\"\n[tls]\nlisten = \"127.0.0.1:8443\"\n{acme}\n[[tls.cert]]\n{cert}\n"
+            )
+        };
+        let acme =
+            "[tls.acme]\nagree_tos = true\nemail = \"me@example.com\"\ncache_dir = \"/tmp/acme\"";
+        let cfg =
+            Config::from_toml(&tls(acme, "domains = [\"Example.com\"]\nacme = true")).unwrap();
+        let t = cfg.tls.unwrap();
+        let a = t.acme.unwrap();
+        assert_eq!(a.directory_url(), "https://acme-v02.api.letsencrypt.org/directory");
+        assert_eq!(a.cert_dir("Example.com"), PathBuf::from("/tmp/acme/example.com"));
+        assert!(t.certs[0].acme && t.certs[0].cert.is_none());
+
+        assert!(route_error(&tls("", "domains = [\"a.test\"]\nacme = true"))
+            .contains("needs a [tls.acme]"));
+        assert!(route_error(&tls(
+            "[tls.acme]\nagree_tos = false",
+            "domains = [\"a.test\"]\nacme = true"
+        ))
+        .contains("agree_tos"));
+        assert!(route_error(&tls(acme, "domains = [\"*.a.test\"]\nacme = true")).contains("DNS-01"));
+        assert!(route_error(&tls(acme, "domains = [\"a.test\"]\nacme = true\ncert = \"c\""))
+            .contains("remove `cert`"));
+        assert!(route_error(&tls(acme, "domains = [\"a.test\"]")).contains("or `acme = true`"));
+        assert!(route_error(&tls(
+            "[tls.acme]\nagree_tos = true\ndirectory = \"http://insecure\"",
+            "domains = [\"a.test\"]\nacme = true"
+        ))
+        .contains("https://"));
     }
 
     #[test]

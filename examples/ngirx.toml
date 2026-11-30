@@ -52,6 +52,17 @@ brotli_quality = 4
 # key = "/etc/letsencrypt/live/example.com/privkey.pem"
 # default = true
 #
+# # Automatic certificates (Let's Encrypt). Needs port 80 reaching server.listen.
+# [tls.acme]
+# agree_tos = true
+# email = "admin@example.com"
+# directory = "letsencrypt-staging"   # switch to "letsencrypt" once it works
+# cache_dir = "/var/lib/ngirx/acme"
+#
+# [[tls.cert]]
+# domains = ["blog.example.com"]
+# acme = true
+#
 # [[tls.cert]]
 # domains = ["*.apps.example.com"]
 # cert = "/etc/ngirx/apps/fullchain.pem"

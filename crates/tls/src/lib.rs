@@ -14,7 +14,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ngirx_config::TlsConfig;
+use ngirx_config::{CertConfig, TlsConfig};
 use rustls::crypto::CryptoProvider;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -26,6 +26,8 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 pub const ALPN_H2: &[u8] = b"h2";
 /// ALPN protocol id for HTTP/1.1.
 pub const ALPN_HTTP11: &[u8] = b"http/1.1";
+
+pub mod acme;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
@@ -60,6 +62,8 @@ pub enum TlsError {
     Rustls(#[from] rustls::Error),
     #[error("tls: no certificates configured")]
     Empty,
+    #[error("tls: could not create a placeholder certificate: {0}")]
+    Placeholder(String),
 }
 
 /// Loads every certificate from a PEM file (leaf first, then intermediates).
@@ -178,13 +182,43 @@ impl ResolvesServerCert for SniResolver {
     }
 }
 
+/// Certificate and key file paths for `cert`: the configured ones, or the
+/// files in the ACME cache for `acme = true` certificates.
+pub fn cert_paths(tls: &TlsConfig, cert: &CertConfig) -> Option<(PathBuf, PathBuf)> {
+    if cert.acme {
+        let dir = tls.acme.as_ref()?.cert_dir(cert.domains.first()?);
+        Some((dir.join(acme::CERT_FILE), dir.join(acme::KEY_FILE)))
+    } else {
+        Some((cert.cert.clone()?, cert.key.clone()?))
+    }
+}
+
+/// A throwaway self-signed certificate for `domains`.
+fn placeholder(
+    provider: &CryptoProvider,
+    domains: &[String],
+) -> Result<Arc<CertifiedKey>, TlsError> {
+    let ck = rcgen::generate_simple_self_signed(domains.to_vec())
+        .map_err(|e| TlsError::Placeholder(e.to_string()))?;
+    let key = PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
+    let signing_key = provider.key_provider.load_private_key(key)?;
+    Ok(Arc::new(CertifiedKey::new(vec![ck.cert.der().clone()], signing_key)))
+}
+
 /// Builds the rustls server config for the `[tls]` section: loads every
 /// certificate, wires up SNI and sets ALPN.
 pub fn server_config(tls: &TlsConfig) -> Result<Arc<ServerConfig>, TlsError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut entries = Vec::with_capacity(tls.certs.len());
     for cert in &tls.certs {
-        let key = load_certified_key(&provider, &cert.cert, &cert.key)?;
+        let key = match cert_paths(tls, cert) {
+            Some((cert_path, key_path)) if !cert.acme || cert_path.exists() => {
+                load_certified_key(&provider, &cert_path, &key_path)?
+            }
+            // ACME certificate not issued yet: serve a self-signed stand-in
+            // so the listener can start; it is swapped out once issued.
+            _ => placeholder(&provider, &cert.domains)?,
+        };
         entries.push((cert.domains.clone(), key));
     }
     let resolver = SniResolver::new(entries, tls.default_cert_index())?;
@@ -204,7 +238,6 @@ pub fn server_config(tls: &TlsConfig) -> Result<Arc<ServerConfig>, TlsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ngirx_config::CertConfig;
 
     struct TestCert {
         cert: PathBuf,
@@ -228,14 +261,16 @@ mod tests {
             http2_max_concurrent_streams: 100,
             handshake_timeout_secs: 10,
             certs,
+            acme: None,
         }
     }
 
     fn cert_config(c: &TestCert, domains: &[&str], default: bool) -> CertConfig {
         CertConfig {
             domains: domains.iter().map(|d| (*d).to_owned()).collect(),
-            cert: c.cert.clone(),
-            key: c.key.clone(),
+            cert: Some(c.cert.clone()),
+            key: Some(c.key.clone()),
+            acme: false,
             default,
         }
     }
