@@ -1,0 +1,26 @@
+[package]
+name = "ngirx"
+description = "NgirX: a small, resource-friendly reverse proxy and static file server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "ngirx"
+path = "src/main.rs"
+
+[dependencies]
+ngirx-config.workspace = true
+ngirx-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

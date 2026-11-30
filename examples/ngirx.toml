@@ -1,0 +1,41 @@
+# Example NgirX configuration.
+# Run with: cargo run -p ngirx -- --config examples/ngirx.toml
+
+[server]
+listen = "127.0.0.1:8080"
+# Tokio worker threads. 0 = one per CPU core. On a small VPS, 1 or 2 is plenty.
+workers = 1
+# Seconds to wait for in-flight requests on SIGTERM / Ctrl-C.
+shutdown_timeout_secs = 30
+# Seconds a client has to send the request headers.
+header_read_timeout_secs = 30
+
+[log]
+# tracing filter; RUST_LOG overrides it.
+level = "info"
+# "text" for humans, "json" for log shippers.
+format = "text"
+# One structured event per request on the `ngirx::access` target.
+access_log = true
+
+# Routes: the most specific matching `host` wins first, then the longest
+# matching `path` prefix inside that host. Omit `host` to match any host.
+
+# Proxy /api/* to a local backend, removing the /api prefix.
+[[route]]
+path = "/api"
+proxy = "http://127.0.0.1:3000"
+strip_prefix = true
+timeout_secs = 30
+
+# A whole virtual host proxied to another service, keeping the client's Host.
+[[route]]
+host = "app.example.com"
+proxy = "http://127.0.0.1:4000"
+preserve_host = true
+
+# Everything else: static files.
+[[route]]
+path = "/"
+root = "examples/www"
+index = "index.html"
