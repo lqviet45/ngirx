@@ -1,5 +1,9 @@
 //! Reverse proxy. Clients may speak HTTP/1.1 or HTTP/2; upstreams are
 //! always reached over pooled HTTP/1.1.
+//!
+//! HTTP/1.1 `Upgrade` requests (WebSocket and friends) get their own
+//! upstream connection; after a `101 Switching Protocols` the two sockets
+//! are spliced together until either side closes.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -10,7 +14,8 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::net::TcpStream;
 
 use crate::body::{self, Body};
 use crate::server::Scheme;
@@ -44,13 +49,17 @@ pub enum ProxyError {
     Timeout,
     Upstream(hyper_util::client::legacy::Error),
     BadUri(http::Error),
+    /// Connecting to the upstream for an upgrade failed.
+    Connect(std::io::Error),
+    /// HTTP error on a dedicated (upgrade) upstream connection.
+    Http(hyper::Error),
 }
 
 impl ProxyError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
-            Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+            Self::Upstream(_) | Self::Connect(_) | Self::Http(_) => StatusCode::BAD_GATEWAY,
             Self::BadUri(_) => StatusCode::BAD_REQUEST,
         }
     }
@@ -62,6 +71,8 @@ impl std::fmt::Display for ProxyError {
             Self::Timeout => f.write_str("upstream timed out"),
             Self::Upstream(e) => write!(f, "upstream error: {e}"),
             Self::BadUri(e) => write!(f, "could not build upstream URI: {e}"),
+            Self::Connect(e) => write!(f, "upstream connect failed: {e}"),
+            Self::Http(e) => write!(f, "upstream error: {e}"),
         }
     }
 }
@@ -108,6 +119,10 @@ impl Proxy {
                 req.uri().authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok())
             });
 
+        let upgrade = (req.version() == http::Version::HTTP_11)
+            .then(|| upgrade_protocol(req.headers()))
+            .flatten();
+
         let headers = req.headers_mut();
         strip_hop_by_hop(headers);
         append_forwarded_for(headers, peer.addr);
@@ -126,9 +141,17 @@ impl Proxy {
         } else if let Some(host) = original_host {
             headers.insert(header::HOST, host);
         }
-        *req.uri_mut() = uri;
         *req.version_mut() = http::Version::HTTP_11;
 
+        if let Some(protocol) = upgrade {
+            let headers = req.headers_mut();
+            headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+            headers.insert(header::UPGRADE, protocol);
+            let fut = forward_upgrade(req, uri);
+            return tokio::time::timeout(timeout, fut).await.unwrap_or(Err(ProxyError::Timeout));
+        }
+
+        *req.uri_mut() = uri;
         let res = match tokio::time::timeout(timeout, self.client.request(req)).await {
             Err(_) => return Err(ProxyError::Timeout),
             Ok(Err(e)) => return Err(ProxyError::Upstream(e)),
@@ -140,6 +163,86 @@ impl Proxy {
         let body = incoming.map_err(|e| Box::new(e) as body::BoxError).boxed();
         Ok(Response::from_parts(parts, body))
     }
+}
+
+/// The `Upgrade` value when the request asks for a protocol upgrade
+/// (`Connection: upgrade` plus an `Upgrade` header).
+fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
+    let wants = headers.get_all(header::CONNECTION).iter().any(|v| {
+        v.to_str().is_ok_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")))
+    });
+    if !wants {
+        return None;
+    }
+    headers.get(header::UPGRADE).cloned()
+}
+
+/// Sends an upgrade request on a fresh upstream connection. On `101` the
+/// client and upstream connections are joined in a background task.
+async fn forward_upgrade(
+    mut req: Request<Incoming>,
+    uri: Uri,
+) -> Result<Response<Body>, ProxyError> {
+    let authority = uri.authority().cloned().ok_or_else(|| {
+        ProxyError::Connect(std::io::Error::other("upstream URI has no authority"))
+    })?;
+    let host = authority.host().trim_start_matches('[').trim_end_matches(']').to_owned();
+    let port = authority.port_u16().unwrap_or(80);
+    // A direct connection sends the request line as given: use origin-form.
+    let origin_form = uri.path_and_query().map_or("/", |pq| pq.as_str());
+    *req.uri_mut() = origin_form
+        .parse()
+        .map_err(|e: http::uri::InvalidUri| ProxyError::BadUri(http::Error::from(e)))?;
+
+    let client_upgrade = hyper::upgrade::on(&mut req);
+    let stream = TcpStream::connect((host.as_str(), port)).await.map_err(ProxyError::Connect)?;
+    let _ = stream.set_nodelay(true);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(ProxyError::Http)?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.with_upgrades().await {
+            tracing::debug!(error = %e, "upstream upgrade connection error");
+        }
+    });
+
+    let mut res = sender.send_request(req).await.map_err(ProxyError::Http)?;
+    if res.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let (mut parts, incoming) = res.into_parts();
+        strip_hop_by_hop(&mut parts.headers);
+        let body = incoming.map_err(|e| Box::new(e) as body::BoxError).boxed();
+        return Ok(Response::from_parts(parts, body));
+    }
+
+    let upstream_upgrade = hyper::upgrade::on(&mut res);
+    let (mut parts, _) = res.into_parts();
+    let protocol = parts.headers.get(header::UPGRADE).cloned();
+    strip_hop_by_hop(&mut parts.headers);
+    parts.headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    if let Some(protocol) = protocol {
+        parts.headers.insert(header::UPGRADE, protocol);
+    }
+
+    tokio::spawn(async move {
+        match tokio::try_join!(client_upgrade, upstream_upgrade) {
+            Ok((client, upstream)) => {
+                let mut client = TokioIo::new(client);
+                let mut upstream = TokioIo::new(upstream);
+                match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+                    Ok((up, down)) => {
+                        tracing::debug!(
+                            bytes_up = up,
+                            bytes_down = down,
+                            "upgraded connection closed"
+                        );
+                    }
+                    Err(e) => tracing::debug!(error = %e, "upgraded connection error"),
+                }
+            }
+            Err(e) => tracing::debug!(error = %e, "protocol upgrade failed"),
+        }
+    });
+    Ok(Response::from_parts(parts, body::empty()))
 }
 
 /// Joins the upstream base (`http://host:port/base`) with the request path
