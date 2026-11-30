@@ -4,7 +4,10 @@
 pub mod body;
 pub mod proxy;
 pub mod router;
+pub mod server;
 pub mod static_files;
+
+pub use server::Server;
 
 /// Value sent in the `Server` response header.
 pub const SERVER_HEADER: &str = concat!("ngirx/", env!("CARGO_PKG_VERSION"));
