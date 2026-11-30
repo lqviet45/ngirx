@@ -1,4 +1,5 @@
-//! HTTP/1.1 reverse proxy.
+//! Reverse proxy. Clients may speak HTTP/1.1 or HTTP/2; upstreams are
+//! always reached over pooled HTTP/1.1.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -12,6 +13,14 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 
 use crate::body::{self, Body};
+use crate::server::Scheme;
+
+/// The client side of a proxied request.
+#[derive(Debug, Clone, Copy)]
+pub struct Peer {
+    pub addr: SocketAddr,
+    pub scheme: Scheme,
+}
 
 /// Headers that apply to a single connection and must not be forwarded
 /// (RFC 9110 section 7.6.1).
@@ -90,15 +99,19 @@ impl Proxy {
         path: &str,
         preserve_host: bool,
         timeout: Duration,
-        client_addr: SocketAddr,
+        peer: Peer,
     ) -> Result<Response<Body>, ProxyError> {
         let uri = upstream_uri(upstream, path, req.uri().query()).map_err(ProxyError::BadUri)?;
-        let original_host = req.headers().get(header::HOST).cloned();
+        // HTTP/2 clients send `:authority` (kept in the URI) instead of `Host`.
+        let original_host =
+            req.headers().get(header::HOST).cloned().or_else(|| {
+                req.uri().authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok())
+            });
 
         let headers = req.headers_mut();
         strip_hop_by_hop(headers);
-        append_forwarded_for(headers, client_addr);
-        headers.insert(&X_FORWARDED_PROTO, HeaderValue::from_static("http"));
+        append_forwarded_for(headers, peer.addr);
+        headers.insert(&X_FORWARDED_PROTO, HeaderValue::from_static(peer.scheme.as_str()));
         if let Some(host) = &original_host {
             if !headers.contains_key(&X_FORWARDED_HOST) {
                 headers.insert(&X_FORWARDED_HOST, host.clone());
@@ -110,6 +123,8 @@ impl Proxy {
                     headers.insert(header::HOST, v);
                 }
             }
+        } else if let Some(host) = original_host {
+            headers.insert(header::HOST, host);
         }
         *req.uri_mut() = uri;
         *req.version_mut() = http::Version::HTTP_11;

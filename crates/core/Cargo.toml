@@ -11,6 +11,7 @@ authors.workspace = true
 
 [dependencies]
 ngirx-config.workspace = true
+ngirx-tls.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
@@ -21,9 +22,13 @@ hyper-util.workspace = true
 mime_guess.workspace = true
 percent-encoding.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
