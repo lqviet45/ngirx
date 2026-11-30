@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use ngirx_config::{Config, ConfigError, HealthCheckConfig, RouteAction};
 
+use crate::ratelimit::RateLimiter;
 use crate::upstream::UpstreamPool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +67,8 @@ pub struct Route {
     pub action: RouteAction,
     /// Upstream pool, for proxy routes.
     pub pool: Option<Arc<UpstreamPool>>,
+    /// Per-client rate limiter, when `[route.rate_limit]` is set.
+    pub limiter: Option<Arc<RateLimiter>>,
 }
 
 impl Route {
@@ -124,6 +127,7 @@ impl Router {
                 strip_prefix: rc.strip_prefix,
                 action,
                 pool,
+                limiter: rc.rate_limit.as_ref().map(|rl| Arc::new(RateLimiter::new(rl))),
             };
             match groups.iter_mut().find(|(h, _)| *h == host) {
                 Some((_, routes)) => {

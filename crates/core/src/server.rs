@@ -487,8 +487,19 @@ async fn handle(
     let mut route_label = String::from("-");
     let mut upstream_label = String::from("-");
 
-    let res = match state.router.find(&host, &path) {
+    let found = state.router.find(&host, &path);
+    // Rate limiting runs before any work for the route (exactly once).
+    let refused = found.and_then(|r| r.limiter.as_ref()).and_then(|l| l.check(remote.ip()).err());
+    let res = match found {
         None => body::status_response(StatusCode::NOT_FOUND),
+        Some(route) if refused.is_some() => {
+            route_label = route.label();
+            let wait = refused.unwrap_or_default();
+            let mut res = body::status_response(StatusCode::TOO_MANY_REQUESTS);
+            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs.max(1)));
+            res
+        }
         Some(route) => {
             route_label = route.label();
             let rewritten = route.rewrite_path(&path).into_owned();

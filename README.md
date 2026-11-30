@@ -46,6 +46,8 @@ port and serve a static site"*, where we want:
 - **Load balancing** across several upstreams (`round_robin`, `least_conn`,
   `ip_hash`) with passive failure detection, one automatic retry for
   bodyless `GET`/`HEAD`/`OPTIONS`, and optional active health checks *(v0.3)*
+- **Rate limiting** per route and client IP (token bucket, `429` with
+  `Retry-After`), with bounded memory *(v0.3)*
 - **Static files** with index files, directory redirects, MIME types,
   `Last-Modified` / `If-Modified-Since`, `HEAD`, and path traversal +
   symlink-escape protection
@@ -140,6 +142,31 @@ healthy_threshold = 1         # passed checks in a row before "up" again
   rather than failing outright.
 - Health state starts fresh (everything up) after a config reload.
 
+### Rate limiting
+
+```toml
+[[route]]
+path = "/login"
+proxy = "http://127.0.0.1:3000"
+
+[route.rate_limit]
+requests_per_second = 1     # sustained rate per client (fractions allowed)
+burst = 5                   # requests allowed at once (default: 2 x rate)
+max_clients = 100000        # clients tracked for this route (default)
+```
+
+Each client gets a token bucket per route: up to `burst` requests at once,
+refilled at `requests_per_second`. A request without a token gets
+`429 Too Many Requests` with `Retry-After` and never reaches the upstream
+or the disk. Clients are identified by the TCP peer address; IPv6
+addresses are grouped by /64. Memory is bounded by `max_clients`: idle
+clients (whose bucket is full again) are forgotten first. Buckets start
+fresh after a config reload.
+
+> If NgirX sits behind a CDN or another proxy, every request comes from
+> that proxy's addresses and they share one bucket. Trusting
+> `X-Forwarded-For` from known proxies is planned.
+
 ### HTTPS and HTTP/2
 
 Add a `[tls]` section to open an HTTPS listener next to `server.listen`.
@@ -207,6 +234,7 @@ key = "/etc/ngirx/apps/privkey.pem"
 | `balance` | proxy | `round_robin` | `round_robin`, `least_conn` or `ip_hash` |
 | `max_fails` | proxy | `3` | Failed attempts in a row before an upstream is skipped (`0` = never) |
 | `fail_timeout_secs` | proxy | `10` | How long a failed upstream is skipped |
+| `rate_limit` | all | — | Per-client limit table, see [Rate limiting](#rate-limiting) |
 | `strip_prefix` | all | `false` | Remove `path` before forwarding / file lookup |
 | `preserve_host` | proxy | `false` | Send the client's `Host` instead of the upstream's |
 | `timeout_secs` | proxy | `60` | Time to wait for the upstream response head |
@@ -305,7 +333,7 @@ Planned, roughly in priority order. Not built yet:
 - [x] WebSocket / `Upgrade` proxying *(v0.2)*
 - [x] Response compression: gzip, brotli *(v0.2)*; zstd later
 - [x] Load balancing across multiple upstreams, health checks *(v0.3)*
-- [ ] Rate limiting
+- [x] Rate limiting per client IP *(v0.3)*; trusted `X-Forwarded-For` later
 - [ ] Automatic certificates via ACME (Let's Encrypt)
 - [ ] Prometheus metrics endpoint
 - [ ] Range requests and ETags for static files

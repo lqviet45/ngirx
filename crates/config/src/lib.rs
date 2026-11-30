@@ -374,6 +374,9 @@ pub struct RouteConfig {
     /// Active health checks against every upstream of this route.
     #[serde(default)]
     pub health_check: Option<HealthCheckConfig>,
+    /// Per-client request rate limit for this route.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
     /// Directory to serve static files from.
     #[serde(default)]
     pub root: Option<PathBuf>,
@@ -393,6 +396,58 @@ pub struct RouteConfig {
 
 fn default_path() -> String {
     "/".to_owned()
+}
+
+/// `[route.rate_limit]`: a token bucket per client address.
+///
+/// Each client may send `burst` requests at once, refilled at
+/// `requests_per_second`. IPv6 clients are grouped by /64, since one host
+/// usually controls a whole /64.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitConfig {
+    /// Sustained rate per client. Fractions are allowed (`0.5` = one request
+    /// every two seconds).
+    pub requests_per_second: f64,
+    /// Requests a client may send in a burst. Default: twice the rate,
+    /// at least 1.
+    #[serde(default)]
+    pub burst: Option<u32>,
+    /// Upper bound on tracked clients for this route; the least recently
+    /// seen are forgotten first. Default 100000 (a few MB at most).
+    #[serde(default = "default_rl_max_clients")]
+    pub max_clients: usize,
+}
+
+impl RateLimitConfig {
+    pub fn burst(&self) -> u32 {
+        self.burst.unwrap_or_else(|| {
+            let twice = (self.requests_per_second * 2.0).ceil();
+            if twice >= f64::from(u32::MAX) {
+                u32::MAX
+            } else {
+                // Positive and finite: checked in validation.
+                (twice as u32).max(1)
+            }
+        })
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !self.requests_per_second.is_finite() || self.requests_per_second <= 0.0 {
+            return Err("rate_limit.requests_per_second must be greater than 0".into());
+        }
+        if self.burst == Some(0) {
+            return Err("rate_limit.burst must be at least 1".into());
+        }
+        if self.max_clients == 0 {
+            return Err("rate_limit.max_clients must be greater than 0".into());
+        }
+        Ok(())
+    }
+}
+
+fn default_rl_max_clients() -> usize {
+    100_000
 }
 
 /// Load balancing policy for a route with several upstreams.
@@ -523,6 +578,10 @@ impl RouteConfig {
                     "host {host:?}: wildcards are only supported as a leading '*.'"
                 )));
             }
+        }
+
+        if let Some(rl) = &self.rate_limit {
+            rl.validate().map_err(err)?;
         }
 
         let proxy_list: Option<Vec<&str>> = match (&self.proxy, &self.upstreams) {
@@ -776,6 +835,23 @@ mod tests {
             .contains("greater than 0"));
         assert!(route_error("[[route]]\nroot = \"/x\"\nbalance = \"ip_hash\"")
             .contains("only apply to proxy routes"));
+    }
+
+    #[test]
+    fn parses_rate_limit() {
+        let cfg = Config::from_toml(
+            "[[route]]\nroot = \".\"\n[route.rate_limit]\nrequests_per_second = 2.5\n",
+        )
+        .unwrap();
+        let rl = cfg.routes[0].rate_limit.as_ref().unwrap();
+        assert_eq!(rl.burst(), 5);
+        assert_eq!(rl.max_clients, 100_000);
+        let small = RateLimitConfig { requests_per_second: 0.1, burst: None, max_clients: 1 };
+        assert_eq!(small.burst(), 1);
+        let rl = |body: &str| format!("[[route]]\nroot = \".\"\n[route.rate_limit]\n{body}\n");
+        assert!(route_error(&rl("requests_per_second = 0")).contains("greater than 0"));
+        assert!(route_error(&rl("requests_per_second = 1\nburst = 0")).contains("at least 1"));
+        assert!(route_error(&rl("burst = 3")).contains("requests_per_second"));
     }
 
     #[test]

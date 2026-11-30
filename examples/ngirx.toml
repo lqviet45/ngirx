@@ -71,6 +71,14 @@ host = "app.example.com"
 proxy = "http://127.0.0.1:4000"
 preserve_host = true
 
+# Slow down brute force on a login endpoint: 1 request/s per client, bursts of 5.
+[[route]]
+path = "/api/login"
+proxy = "http://127.0.0.1:3000"
+[route.rate_limit]
+requests_per_second = 1
+burst = 5
+
 # Load balance a service over several instances, with health checks.
 [[route]]
 host = "api.example.com"
