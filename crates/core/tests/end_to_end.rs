@@ -33,13 +33,13 @@ async fn start_upstream() -> SocketAddr {
                             .to_owned()
                     };
                     let line = format!(
-                        "{} {}\nhost={}\nxff={}\nxfh={}\nupgrade={}\n",
+                        "{} {}\nhost={}\nxff={}\nxfh={}\ndrop={}\n",
                         req.method(),
                         req.uri(),
                         h("host"),
                         h("x-forwarded-for"),
                         h("x-forwarded-host"),
-                        h("upgrade"),
+                        h("x-drop"),
                     );
                     let body = req.into_body().collect().await.unwrap().to_bytes();
                     let mut res = Response::new(Full::new(Bytes::from(format!(
@@ -134,15 +134,15 @@ async fn proxies_and_serves_static_files() {
     // request body forwarded.
     let req = Request::post(format!("http://{addr}/submit"))
         .header("host", "app.test")
-        .header("upgrade", "websocket")
-        .header("connection", "upgrade")
+        .header("x-drop", "1")
+        .header("connection", "x-drop")
         .body(Full::new(Bytes::from_static(b"payload")))
         .unwrap();
     let (status, _, body) = send(req).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.starts_with("POST /submit\n"), "{body}");
     assert!(body.contains("host=app.test\n"), "{body}");
-    assert!(body.contains("upgrade=\n"), "{body}");
+    assert!(body.contains("drop=\n"), "{body}");
     assert!(body.ends_with("body=payload"), "{body}");
 
     // Unreachable upstream -> 502.

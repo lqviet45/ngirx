@@ -38,14 +38,24 @@ pub async fn serve(
     let Some(relative) = sanitize(path) else {
         return body::status_response(StatusCode::BAD_REQUEST);
     };
-    let mut target = root.join(&relative);
 
-    let meta = match tokio::fs::metadata(&target).await {
-        Ok(m) => m,
-        Err(e) => return io_error_response(e.kind()),
-    };
-    if meta.is_dir() {
-        if !path.ends_with('/') {
+    // All filesystem work happens in one blocking task: tokio's async fs
+    // helpers each hop to the blocking pool, which dominated the cost of
+    // serving small files.
+    let root = root.to_owned();
+    let index = index.to_owned();
+    let want_body = method != Method::HEAD;
+    let dir_request = path.ends_with('/');
+    let lookup = tokio::task::spawn_blocking(move || {
+        open_file(&root, &relative, &index, dir_request, want_body)
+    })
+    .await
+    .unwrap_or_else(|_| Err(Lookup::Error(ErrorKind::Other)));
+    let opened = match lookup {
+        Ok(o) => o,
+        Err(Lookup::Error(kind)) => return io_error_response(kind),
+        Err(Lookup::NotFound) => return body::status_response(StatusCode::NOT_FOUND),
+        Err(Lookup::Directory) => {
             // `/docs` -> `/docs/` so relative links in the index resolve.
             let mut location = format!("{path}/");
             if let Some(q) = query {
@@ -58,28 +68,8 @@ pub async fn serve(
             }
             return res;
         }
-        target.push(index);
-    }
-
-    // Resolve symlinks and make sure we are still inside root.
-    let (canonical_root, canonical) =
-        match tokio::try_join!(tokio::fs::canonicalize(root), tokio::fs::canonicalize(&target)) {
-            Ok(pair) => pair,
-            Err(e) => return io_error_response(e.kind()),
-        };
-    if !canonical.starts_with(&canonical_root) {
-        return body::status_response(StatusCode::NOT_FOUND);
-    }
-
-    let file = match tokio::fs::File::open(&canonical).await {
-        Ok(f) => f,
-        Err(e) => return io_error_response(e.kind()),
     };
-    let meta = match file.metadata().await {
-        Ok(m) if m.is_file() => m,
-        Ok(_) => return body::status_response(StatusCode::NOT_FOUND),
-        Err(e) => return io_error_response(e.kind()),
-    };
+    let Opened { canonical, meta, content } = opened;
 
     let modified = meta.modified().ok().map(truncate_to_secs);
     if let (Some(modified), Some(since)) = (modified, if_modified_since(req_headers)) {
@@ -92,13 +82,15 @@ pub async fn serve(
     }
 
     let len = meta.len();
-    let body = if method == Method::HEAD {
-        body::empty()
-    } else {
-        let stream = ReaderStream::with_capacity(file, 64 * 1024)
-            .map_ok(Frame::data)
-            .map_err(|e| Box::new(e) as body::BoxError);
-        StreamBody::new(stream).boxed()
+    let body = match content {
+        Content::None => body::empty(),
+        Content::Small(bytes) => body::full(bytes),
+        Content::Stream(file) => {
+            let stream = ReaderStream::with_capacity(tokio::fs::File::from_std(file), 64 * 1024)
+                .map_ok(Frame::data)
+                .map_err(|e| Box::new(e) as body::BoxError);
+            StreamBody::new(stream).boxed()
+        }
     };
 
     let mut res = Response::new(body);
@@ -110,6 +102,71 @@ pub async fn serve(
         set_last_modified(headers, modified);
     }
     res
+}
+
+/// Files up to this size are read in the lookup task and sent in one frame.
+const SMALL_FILE: u64 = 64 * 1024;
+
+enum Content {
+    None,
+    Small(bytes::Bytes),
+    Stream(std::fs::File),
+}
+
+struct Opened {
+    canonical: PathBuf,
+    meta: std::fs::Metadata,
+    content: Content,
+}
+
+enum Lookup {
+    Error(ErrorKind),
+    NotFound,
+    /// A directory was requested without a trailing slash; redirect.
+    Directory,
+}
+
+/// Resolves, checks and opens the file for `relative` under `root`.
+fn open_file(
+    root: &Path,
+    relative: &Path,
+    index: &str,
+    dir_request: bool,
+    want_body: bool,
+) -> Result<Opened, Lookup> {
+    use std::io::Read;
+
+    let mut target = root.join(relative);
+    let meta = std::fs::metadata(&target).map_err(|e| Lookup::Error(e.kind()))?;
+    if meta.is_dir() {
+        if !dir_request {
+            return Err(Lookup::Directory);
+        }
+        target.push(index);
+    }
+
+    // Resolve symlinks and make sure we are still inside root.
+    let canonical_root = std::fs::canonicalize(root).map_err(|e| Lookup::Error(e.kind()))?;
+    let canonical = std::fs::canonicalize(&target).map_err(|e| Lookup::Error(e.kind()))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(Lookup::NotFound);
+    }
+
+    let mut file = std::fs::File::open(&canonical).map_err(|e| Lookup::Error(e.kind()))?;
+    let meta = file.metadata().map_err(|e| Lookup::Error(e.kind()))?;
+    if !meta.is_file() {
+        return Err(Lookup::NotFound);
+    }
+    let content = if !want_body {
+        Content::None
+    } else if meta.len() <= SMALL_FILE {
+        let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        file.read_to_end(&mut buf).map_err(|e| Lookup::Error(e.kind()))?;
+        Content::Small(buf.into())
+    } else {
+        Content::Stream(file)
+    };
+    Ok(Opened { canonical, meta, content })
 }
 
 /// Turns a URL path into a safe relative filesystem path, or `None` if it

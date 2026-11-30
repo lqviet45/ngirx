@@ -18,6 +18,15 @@ format = "text"
 # One structured event per request on the `ngirx::access` target.
 access_log = true
 
+# Response compression for text-like content (HTML, CSS, JS, JSON, SVG...).
+[compression]
+enabled = true
+gzip = true
+brotli = true
+min_length = 1024
+gzip_level = 5
+brotli_quality = 4
+
 # Optional HTTPS listener. Uncomment and point at real certificate files.
 # The same routes are served on both listeners.
 #
@@ -43,6 +52,9 @@ access_log = true
 # cert = "/etc/ngirx/apps/fullchain.pem"
 # key = "/etc/ngirx/apps/privkey.pem"
 
+# Reload this file without a restart: kill -HUP $(pidof ngirx)
+# (routes, compression and TLS certificates; listen addresses need a restart).
+
 # Routes: the most specific matching `host` wins first, then the longest
 # matching `path` prefix inside that host. Omit `host` to match any host.
 
@@ -58,6 +70,11 @@ timeout_secs = 30
 host = "app.example.com"
 proxy = "http://127.0.0.1:4000"
 preserve_host = true
+
+# WebSocket backends need nothing special: Upgrade requests are proxied.
+[[route]]
+path = "/ws"
+proxy = "http://127.0.0.1:5000"
 
 # Everything else: static files.
 [[route]]

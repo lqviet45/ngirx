@@ -46,6 +46,12 @@ port and serve a static site"*, where we want:
 - **Static files** with index files, directory redirects, MIME types,
   `Last-Modified` / `If-Modified-Since`, `HEAD`, and path traversal +
   symlink-escape protection
+- **Hot reload** on `SIGHUP`: routes, compression and TLS certificates are
+  swapped atomically without dropping connections; a broken config is
+  rejected and the running one stays *(v0.2)*
+- **WebSocket** (and any HTTP/1.1 `Upgrade`) proxying *(v0.2)*
+- **gzip / brotli** response compression for text-like content, streamed
+  with bounded memory *(v0.2)*
 - **Structured access logs** (`text` or `json`)
 
 ## Quick start
@@ -166,6 +172,70 @@ key = "/etc/ngirx/apps/privkey.pem"
 | `root` | static | — | Directory to serve |
 | `index` | static | `index.html` | File served for directory requests |
 
+### Hot reload
+
+Edit the config file, then send `SIGHUP`:
+
+```sh
+kill -HUP $(pidof ngirx)          # or: systemctl reload ngirx
+```
+
+NgirX re-reads the file, validates it, loads every certificate and only then
+swaps the new routes and certificates in. New requests, including the next
+request on an already open keep-alive connection, use the new config;
+requests in flight finish with the old one. If anything is wrong (bad TOML,
+missing certificate, key that does not match) the error is logged and the
+old config keeps running. Renewed certificates (e.g. after `certbot renew`)
+are picked up the same way.
+
+Reloaded: `[[route]]`, `[compression]`, `log.access_log`, `[[tls.cert]]`,
+`tls.http2`, `tls.handshake_timeout_secs`.
+Need a restart: `server.listen`, `tls.listen` and turning TLS on or off (a
+reload that changes these is refused), `server.workers`, the other
+`server.*` timeouts, `tls.http2_max_concurrent_streams`, `log.level` /
+`log.format`.
+
+A systemd unit can wire this up with `ExecReload=/bin/kill -HUP $MAINPID`.
+
+### WebSocket
+
+Proxy routes pass HTTP/1.1 `Upgrade` requests (WebSocket, or anything else
+using `Connection: upgrade`) to the upstream on a dedicated connection.
+After the upstream answers `101 Switching Protocols`, bytes are copied both
+ways until either side closes. Nothing to configure:
+
+```toml
+[[route]]
+path = "/ws"
+proxy = "http://127.0.0.1:3000"
+```
+
+`timeout_secs` applies to the upgrade handshake only, not to the open
+tunnel. Over HTTP/2, browsers open a separate HTTP/1.1 connection for
+WebSockets (NgirX does not advertise RFC 8441 extended CONNECT).
+
+### Compression
+
+```toml
+[compression]
+enabled = true         # default false
+gzip = true
+brotli = true          # preferred when the client accepts both
+min_length = 1024      # skip smaller responses with a known length
+gzip_level = 5         # 1-9
+brotli_quality = 4     # 0-11; high values cost a lot of CPU
+```
+
+Applies to static files and proxied responses whose `Content-Type` is
+text-like (HTML, CSS, JS, JSON, XML, SVG, plain text, wasm, fonts), when
+the client sends a matching `Accept-Encoding` and the response is not
+already encoded. Compressible responses always get
+`Vary: Accept-Encoding`; strong `ETag`s become weak on compressed
+responses. Compression streams in 8 KiB chunks and brotli uses a 256 KiB
+window, so memory per response stays small even for large files. `HEAD`,
+`204`, `206`, `304` and `Cache-Control: no-transform` responses are left
+alone.
+
 ### Access log fields
 
 `remote`, `method`, `proto` (`HTTP/1.1` or `HTTP/2.0`), `scheme` (`http` or
@@ -190,9 +260,9 @@ Planned, roughly in priority order. Not built yet:
 - [x] HTTP/2 for clients via ALPN *(v0.2)*
 - [ ] HTTPS upstreams and HTTP/2 to upstreams
 - [ ] HTTP to HTTPS redirect
-- [ ] Hot config reload (SIGHUP) without dropping connections
-- [ ] WebSocket / `Upgrade` proxying
-- [ ] Response compression (gzip, brotli, zstd)
+- [x] Hot config reload (SIGHUP) without dropping connections *(v0.2)*
+- [x] WebSocket / `Upgrade` proxying *(v0.2)*
+- [x] Response compression: gzip, brotli *(v0.2)*; zstd later
 - [ ] Load balancing across multiple upstreams, health checks
 - [ ] Rate limiting
 - [ ] Automatic certificates via ACME (Let's Encrypt)

@@ -50,11 +50,11 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Command::Run => run(config),
+        Command::Run => run(config, cli.config),
     }
 }
 
-fn run(config: Config) -> anyhow::Result<()> {
+fn run(config: Config, path: PathBuf) -> anyhow::Result<()> {
     init_tracing(&config)?;
 
     let mut rt = tokio::runtime::Builder::new_multi_thread();
@@ -75,6 +75,7 @@ fn run(config: Config) -> anyhow::Result<()> {
             version = env!("CARGO_PKG_VERSION"),
             "ngirx started"
         );
+        spawn_reload_on_sighup(server.reloader(), path);
         server.serve(shutdown_signal()).await;
         Ok(())
     })
@@ -94,6 +95,39 @@ fn init_tracing(config: &Config) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Re-reads the config file on SIGHUP and applies it. A bad config is
+/// logged and the running one is kept.
+#[cfg(unix)]
+fn spawn_reload_on_sighup(reloader: ngirx_core::server::Reloader, path: PathBuf) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut hup = match signal(SignalKind::hangup()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot listen for SIGHUP; config reload disabled");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            tracing::info!(path = %path.display(), "SIGHUP received, reloading config");
+            let result = Config::from_file(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|cfg| reloader.reload(&cfg).map(|()| cfg).map_err(|e| e.to_string()));
+            match result {
+                Ok(cfg) => tracing::info!(
+                    routes = cfg.routes.len(),
+                    tls_certs = cfg.tls.as_ref().map_or(0, |t| t.certs.len()),
+                    "config reloaded"
+                ),
+                Err(e) => tracing::error!(error = %e, "reload failed, keeping the running config"),
+            }
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_reload_on_sighup(_reloader: ngirx_core::server::Reloader, _path: PathBuf) {}
 
 async fn shutdown_signal() {
     let ctrl_c = async {

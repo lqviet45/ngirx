@@ -12,6 +12,8 @@ authors.workspace = true
 [dependencies]
 ngirx-config.workspace = true
 ngirx-tls.workspace = true
+arc-swap.workspace = true
+async-compression.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
