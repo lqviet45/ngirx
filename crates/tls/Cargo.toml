@@ -10,6 +10,11 @@ homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
+ngirx-config.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true
