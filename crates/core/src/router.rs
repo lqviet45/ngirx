@@ -136,6 +136,10 @@ pub struct Router {
 impl Router {
     pub fn new(config: &Config) -> Result<Self, ConfigError> {
         let mut groups: Vec<(HostPattern, Vec<Route>)> = Vec::new();
+        // One TLS client (trust store and connection pool) per distinct
+        // upstream TLS setting, shared by the routes that use it.
+        let mut tls_clients: std::collections::HashMap<ngirx_config::UpstreamTls, TlsUpstream> =
+            std::collections::HashMap::new();
         for (index, rc) in config.routes.iter().enumerate() {
             let action = rc.action(index).map_err(|e| rc.locate(e))?;
             let host = HostPattern::parse(rc.host.as_deref());
@@ -151,7 +155,13 @@ impl Router {
                                     "upstream_tls_verify = false: upstream certificates are not checked"
                                 );
                             }
-                            Some(TlsUpstream::new(cfg).map_err(route_err)?)
+                            if let Some(shared) = tls_clients.get(cfg) {
+                                Some(shared.clone())
+                            } else {
+                                let client = TlsUpstream::new(cfg).map_err(route_err)?;
+                                tls_clients.insert(cfg.clone(), client.clone());
+                                Some(client)
+                            }
                         }
                         None => None,
                     };
@@ -246,6 +256,80 @@ impl Router {
         let (_, routes) = self.groups.iter().find(|(pattern, _)| pattern.matches(host))?;
         routes.iter().find(|r| r.path_matches(path))
     }
+}
+
+/// Normalizes a request path before routing, the way nginx does before
+/// matching `location`s, so that `/x/../admin`, `//admin` or `/%61dmin`
+/// cannot slip past the `/admin` route's rules to an upstream that
+/// normalizes paths itself:
+///
+/// - `%XX` escapes of unreserved characters (`A-Z a-z 0-9 - . _ ~`) are
+///   decoded; other escapes are kept, with upper-case hex digits;
+/// - runs of `/` are merged; `.` segments are dropped and `..` removes the
+///   previous segment;
+/// - a trailing `/` (or a final `.` / `..`) is kept as a trailing `/`.
+///
+/// Returns `None` (answer `400`) for paths that climb above `/`, that do not
+/// start with `/`, or that contain an encoded `/` or `\` (`%2F`, `%5C`), a
+/// raw `\`, NUL or a malformed escape: upstreams disagree on what those mean.
+pub fn normalize_path(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix('/')?;
+    let mut segments: Vec<String> = Vec::new();
+    let mut parts = rest.split('/').peekable();
+    let mut trailing = false;
+    while let Some(part) = parts.next() {
+        let last = parts.peek().is_none();
+        let seg = decode_unreserved(part)?;
+        match seg.as_str() {
+            "" | "." => trailing = last,
+            ".." => {
+                segments.pop()?;
+                trailing = last;
+            }
+            _ => {
+                segments.push(seg);
+                trailing = false;
+            }
+        }
+    }
+    let mut out = String::with_capacity(raw.len());
+    for seg in &segments {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if out.is_empty() || trailing {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// Decodes unreserved `%XX` escapes in one path segment and checks the rest.
+fn decode_unreserved(seg: &str) -> Option<String> {
+    let mut out = String::with_capacity(seg.len());
+    let mut rest = seg;
+    while let Some(pos) = rest.find(['%', '\\', '\0']) {
+        out.push_str(&rest[..pos]);
+        if !rest[pos..].starts_with('%') {
+            return None;
+        }
+        let hex = rest.get(pos + 1..pos + 3)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value = u8::from_str_radix(hex, 16).ok()?;
+        if matches!(value, 0 | b'/' | b'\\') {
+            return None;
+        }
+        if value.is_ascii_alphanumeric() || matches!(value, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(value));
+        } else {
+            out.push('%');
+            out.push_str(&hex.to_ascii_uppercase());
+        }
+        rest = &rest[pos + 3..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Lowercases a `Host` value and strips the port (IPv6 aware).
@@ -356,6 +440,39 @@ mod tests {
         )
         .unwrap();
         assert!(Router::new(&cfg).unwrap_err().to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn normalizes_paths() {
+        let n = |p: &str| normalize_path(p);
+        assert_eq!(n("/").as_deref(), Some("/"));
+        assert_eq!(n("/a/b").as_deref(), Some("/a/b"));
+        assert_eq!(n("/a/b/").as_deref(), Some("/a/b/"));
+        assert_eq!(n("//admin/x").as_deref(), Some("/admin/x"));
+        assert_eq!(n("/x/../admin/x").as_deref(), Some("/admin/x"));
+        assert_eq!(n("/x/%2e%2E/admin").as_deref(), Some("/admin"));
+        assert_eq!(n("/%61dmin/x").as_deref(), Some("/admin/x"));
+        assert_eq!(n("/./a/./b/.").as_deref(), Some("/a/b/"));
+        assert_eq!(n("/a/..").as_deref(), Some("/"));
+        assert_eq!(n("/.well-known/acme-challenge/../../admin/x").as_deref(), Some("/admin/x"));
+        assert_eq!(n("/a%20b/%e2%82%ac").as_deref(), Some("/a%20b/%E2%82%AC"));
+        for bad in [
+            "/..",
+            "/a/../..",
+            "/%2e%2e/x",
+            "/a%2fb",
+            "/a%2F..",
+            "/a%5cb",
+            "/a\\b",
+            "/a%00",
+            "/a%zz",
+            "/a%2",
+            "/a%+1",
+            "admin",
+            "",
+        ] {
+            assert_eq!(n(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

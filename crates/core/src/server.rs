@@ -32,7 +32,7 @@ use crate::cache;
 use crate::compress;
 use crate::metrics::{Listener, Metrics};
 use crate::proxy::{Forward, Peer, Proxy, ProxyError};
-use crate::router::{normalize_host, Router};
+use crate::router::{normalize_host, normalize_path, Router};
 use crate::stream::StreamListener;
 use crate::upstream;
 use crate::SERVER_HEADER;
@@ -717,6 +717,20 @@ async fn handle(
     scheme: Scheme,
 ) -> Result<Response<Body>, Infallible> {
     let start = Instant::now();
+    // Route on (and forward) the normalized path, so `/x/../admin` or
+    // `/%61dmin` cannot dodge the rules of the `/admin` route.
+    if req.uri().path() != "*" || req.method() != Method::OPTIONS {
+        let normalized = normalize_path(req.uri().path());
+        let uri = normalized.as_deref().and_then(|p| with_path(req.uri(), p, req.uri().query()));
+        match uri {
+            Some(uri) => *req.uri_mut() = uri,
+            None => {
+                tracing::debug!(%remote, path = req.uri().path(), "refused path");
+                shared.metrics.unmatched().observe(400, start.elapsed());
+                return Ok(body::status_response(StatusCode::BAD_REQUEST));
+            }
+        }
+    }
     if scheme == Scheme::Http && req.uri().path().starts_with(acme::CHALLENGE_PREFIX) {
         if let Some(key_auth) = shared.acme_challenges.answer(req.uri().path()) {
             tracing::info!(%remote, path = req.uri().path(), "answering ACME challenge");

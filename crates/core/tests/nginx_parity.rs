@@ -460,3 +460,65 @@ async fn large_upstream_headers() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers().get_all("set-cookie").iter().count(), 4);
 }
+
+/// Sends `path` verbatim (no client-side normalization) and returns the
+/// status code.
+async fn raw_status(addr: SocketAddr, path: &str) -> u16 {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: x.test\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out);
+    text.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn path_tricks_do_not_bypass_route_rules() {
+    let up = start_upstream(None).await;
+    let ngirx = start(&format!(
+        r#"
+        [server]
+        listen = "127.0.0.1:0"
+
+        [[route]]
+        proxy = "http://{up}"
+
+        [[route]]
+        path = "/admin"
+        proxy = "http://{up}"
+        access = ["deny all"]
+
+        [[route]]
+        path = "/private"
+        proxy = "http://{up}"
+        [route.basic_auth]
+        users = ["u:$2y$04$Y5qHUSsgmqi9mwBLyEcp8O1KwYSGsJcVdp2XLd8yPFWq/RHDnGaQ."]
+
+        [[route]]
+        path = "/hidden"
+        status = 404
+        "#
+    ))
+    .await;
+    let a = ngirx.addr;
+    assert_eq!(raw_status(a, "/public").await, 200);
+    for p in [
+        "/admin/x",
+        "/x/../admin/x",
+        "/%61dmin/x",
+        "//admin/x",
+        "/x/%2e%2e/admin",
+        "/.well-known/acme-challenge/../../admin/x",
+        "/./admin",
+    ] {
+        assert_eq!(raw_status(a, p).await, 403, "{p}");
+    }
+    for p in ["/private", "/a/../private/x", "/%70rivate"] {
+        assert_eq!(raw_status(a, p).await, 401, "{p}");
+    }
+    assert_eq!(raw_status(a, "/a/../hidden").await, 404);
+    for p in ["/../admin", "/admin%2fx", "/a%5c..", "/a%00"] {
+        assert_eq!(raw_status(a, p).await, 400, "{p}");
+    }
+}
