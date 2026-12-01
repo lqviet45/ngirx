@@ -94,4 +94,3 @@ Prepared as the first release but not published; see 0.4.0.
 
 [Unreleased]: https://github.com/lqviet45/ngirx/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/lqviet45/ngirx/releases/tag/v0.4.0
-[0.3.0]: https://github.com/lqviet45/ngirx/releases/tag/v0.3.0
