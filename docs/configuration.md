@@ -24,6 +24,7 @@ A complete, commented example is in
   - [Basic authentication](#basic-authentication)
   - [IP access rules](#ip-access-rules)
   - [Response cache](#response-cache)
+- [`[[stream]]`: TCP and UDP](#stream-tcp-and-udp)
 - [`[compression]`](#compression)
 - [`[metrics]`](#metrics)
 - [`[tls]`](#tls)
@@ -35,7 +36,8 @@ A complete, commented example is in
 |---|---|---|
 | `[server]` | no | Plain HTTP listener, worker threads, timeouts |
 | `[log]` | no | Log level, format, access log |
-| `[[route]]` | yes, at least one | Where requests go |
+| `[[route]]` | at least one route or stream | Where HTTP requests go |
+| `[[stream]]` | no | Raw TCP / UDP forwarding |
 | `[compression]` | no | gzip / brotli responses |
 | `[metrics]` | no | Prometheus endpoint on its own listener |
 | `[tls]` | no | HTTPS listener, certificates, ACME |
@@ -508,6 +510,47 @@ strong `ETag`s become weak on compressed responses. Compression streams in
 small for large files too. `HEAD`, `204`, `206`, `304` and
 `Cache-Control: no-transform` responses are left alone.
 
+## `[[stream]]`: TCP and UDP
+
+Forwards raw TCP connections or UDP datagrams, like nginx's `stream`
+block, for databases, game servers, DNS, SSH and so on:
+
+```toml
+[[stream]]
+listen = "0.0.0.0:5432"
+upstreams = ["10.0.0.5:5432", "10.0.0.6:5432"]
+access = ["allow 10.0.0.0/8", "deny all"]
+
+[[stream]]
+listen = "0.0.0.0:53"
+protocol = "udp"
+upstreams = ["127.0.0.1:5353"]
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `listen` | required | Address to listen on. |
+| `protocol` | `"tcp"` | `tcp` or `udp`. |
+| `upstreams` | required | `host:port` list, used in turn (round robin). |
+| `connect_timeout_secs` | `10` | TCP: time to connect to an upstream before trying the next. |
+| `idle_timeout_secs` | `600` (TCP), `60` (UDP) | Close a connection / forget a UDP session after this long without traffic. |
+| `access` | none | `allow` / `deny` rules, as for [routes](#ip-access-rules). |
+| `max_sessions` | `1024` | UDP: concurrent client sessions; datagrams from new clients beyond this are dropped. |
+
+- TCP: when an upstream refuses or times out, the next one is tried. Bytes
+  are copied both ways; each side's close is passed on. One line per
+  closed connection goes to the access log with the bytes sent and
+  received.
+- UDP: each client address gets its own upstream socket (a session), so
+  replies go back to the right client. Sessions end after
+  `idle_timeout_secs`.
+- Denied TCP clients are disconnected right away; denied UDP datagrams are
+  dropped.
+- Streams are set up at startup: changing `[[stream]]` needs a restart (a
+  reload that changes them is refused). Host names in `upstreams` are
+  resolved per connection / session.
+- No TLS termination or PROXY protocol for streams yet.
+
 ## `[metrics]`
 
 ```toml
@@ -581,7 +624,7 @@ How certificates are chosen and how ACME works is described in
 
 | Applied on reload | Needs a restart |
 |---|---|
-| `[[route]]` (all keys), `include` and the included files | `server.listen`, `tls.listen`, `metrics.listen`, adding or removing `[tls]` / `[metrics]` (a reload that changes these is refused) |
+| `[[route]]` (all keys), `include` and the included files | `server.listen`, `tls.listen`, `metrics.listen`, adding or removing `[tls]` / `[metrics]`, any `[[stream]]` change (a reload that changes these is refused) |
 | `[compression]` | `server.workers`, `server.shutdown_timeout_secs`, `server.header_read_timeout_secs` |
 | `log.access_log` | `log.level`, `log.format` |
 | `[[tls.cert]]`, `[tls.acme]` | `tls.http2_max_concurrent_streams` |

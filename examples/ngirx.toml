@@ -149,3 +149,9 @@ index = "index.html"
 # [route.cache]
 # ttl_secs = 60
 # max_size_mb = 16
+
+# Raw TCP / UDP forwarding (nginx `stream`). Needs a restart to change.
+# [[stream]]
+# listen = "0.0.0.0:5432"
+# upstreams = ["10.0.0.5:5432"]
+# access = ["allow 10.0.0.0/8", "deny all"]

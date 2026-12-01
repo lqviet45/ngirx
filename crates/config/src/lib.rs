@@ -88,6 +88,94 @@ pub struct Config {
     /// Routes are matched by host first, then by the longest path prefix.
     #[serde(default, rename = "route")]
     pub routes: Vec<RouteConfig>,
+    /// Plain TCP / UDP forwarding, like nginx's `stream` block.
+    #[serde(default, rename = "stream")]
+    pub streams: Vec<StreamConfig>,
+}
+
+/// Transport of a `[[stream]]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+/// `[[stream]]`: forward raw TCP connections or UDP datagrams.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamConfig {
+    /// Address to listen on, e.g. `0.0.0.0:5432`.
+    pub listen: SocketAddr,
+    /// `tcp` (default) or `udp`.
+    #[serde(default)]
+    pub protocol: StreamProtocol,
+    /// Upstream `host:port`, tried in turn (round robin; a TCP connection
+    /// that fails moves on to the next one).
+    pub upstreams: Vec<String>,
+    /// TCP: seconds to wait for the upstream connection. Default 10.
+    #[serde(default = "default_stream_connect_timeout")]
+    pub connect_timeout_secs: u64,
+    /// Seconds without traffic after which a TCP connection or UDP session
+    /// is closed. Default 600 for TCP, 60 for UDP.
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
+    /// IP rules, as for routes: `["allow 10.0.0.0/8", "deny all"]`.
+    #[serde(default)]
+    pub access: Vec<String>,
+    /// UDP: upper bound on concurrent client sessions. Default 1024.
+    #[serde(default = "default_udp_sessions")]
+    pub max_sessions: usize,
+}
+
+fn default_stream_connect_timeout() -> u64 {
+    10
+}
+
+fn default_udp_sessions() -> usize {
+    1024
+}
+
+impl StreamConfig {
+    pub fn connect_timeout(&self) -> Duration {
+        Duration::from_secs(self.connect_timeout_secs)
+    }
+
+    pub fn idle_timeout(&self) -> Duration {
+        let default = match self.protocol {
+            StreamProtocol::Tcp => 600,
+            StreamProtocol::Udp => 60,
+        };
+        Duration::from_secs(self.idle_timeout_secs.unwrap_or(default))
+    }
+
+    fn validate(&self, index: usize) -> Result<(), ConfigError> {
+        let err = |m: String| {
+            Err(ConfigError::Invalid(format!("stream #{index} ({}): {m}", self.listen)))
+        };
+        if self.upstreams.is_empty() {
+            return err("`upstreams` must list at least one host:port".into());
+        }
+        for u in &self.upstreams {
+            let ok = u
+                .rsplit_once(':')
+                .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0));
+            if !ok || u.contains("://") {
+                return err(format!("upstream {u:?} must be host:port"));
+            }
+        }
+        if self.connect_timeout_secs == 0 || self.idle_timeout_secs == Some(0) {
+            return err("timeouts must be greater than 0".into());
+        }
+        if self.max_sessions == 0 {
+            return err("max_sessions must be greater than 0".into());
+        }
+        if let Err(e) = AccessRules::parse(&self.access) {
+            return err(e);
+        }
+        Ok(())
+    }
 }
 
 /// Listener and runtime settings.
@@ -1130,10 +1218,26 @@ impl Config {
 
     /// Checks every route and global setting.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.routes.is_empty() {
+        if self.routes.is_empty() && self.streams.is_empty() {
             return Err(ConfigError::Invalid(
-                "no routes configured; add at least one [[route]] table".into(),
+                "no routes configured; add at least one [[route]] or [[stream]] table".into(),
             ));
+        }
+        let mut stream_addrs = std::collections::HashSet::new();
+        for (i, s) in self.streams.iter().enumerate() {
+            s.validate(i)?;
+            let taken = s.listen.port() != 0
+                && ((s.protocol == StreamProtocol::Tcp
+                    && (s.listen == self.server.listen
+                        || self.tls.as_ref().is_some_and(|t| t.listen == s.listen)
+                        || self.metrics.as_ref().is_some_and(|m| m.listen == s.listen)))
+                    || !stream_addrs.insert((s.listen, s.protocol)));
+            if taken {
+                return Err(ConfigError::Invalid(format!(
+                    "stream #{i}: {} is already used by another listener",
+                    s.listen
+                )));
+            }
         }
         if self.server.header_read_timeout_secs == 0 {
             return Err(ConfigError::Invalid(
