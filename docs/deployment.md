@@ -110,7 +110,7 @@ Things you may need to adjust:
 ## Docker
 
 The image `ghcr.io/lqviet45/ngirx` is built for `linux/amd64` and
-`linux/arm64`. Tags: the version (`0.3.0`), the minor series (`0.3`) and
+`linux/arm64`. Tags: the version (`0.4.0`), the minor series (`0.4`) and
 `latest`.
 
 - Based on distroless `static`: the NgirX binary, CA certificates and

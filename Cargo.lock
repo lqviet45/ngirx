@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "ngirx"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bcrypt",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "ngirx-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "http",
  "regex-lite",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "ngirx-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "async-compression",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "ngirx-tls"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "instant-acme",
  "ngirx-config",

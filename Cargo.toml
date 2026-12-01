@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/config", "crates/tls", "crates/cli"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -14,9 +14,9 @@ keywords = ["proxy", "reverse-proxy", "web-server", "http", "nginx"]
 categories = ["network-programming", "web-programming::http-server"]
 
 [workspace.dependencies]
-ngirx-config = { path = "crates/config", version = "0.3.0" }
-ngirx-core = { path = "crates/core", version = "0.3.0" }
-ngirx-tls = { path = "crates/tls", version = "0.3.0" }
+ngirx-config = { path = "crates/config", version = "0.4.0" }
+ngirx-core = { path = "crates/core", version = "0.4.0" }
+ngirx-tls = { path = "crates/tls", version = "0.4.0" }
 
 anyhow = "1"
 arc-swap = "1"

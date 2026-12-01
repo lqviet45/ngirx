@@ -7,6 +7,12 @@ change the config format; such changes are called out below.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+First published release. It contains everything listed under 0.3.0,
+which was prepared but never released, plus the changes below. No config
+change is needed coming from 0.3.0.
+
 ### Added
 
 - `include = ["sites/*.toml"]` pulls `[[route]]` tables from other files
@@ -44,7 +50,7 @@ change the config format; such changes are called out below.
 
 ## [0.3.0]
 
-First public release.
+Prepared as the first release but not published; see 0.4.0.
 
 ### Serving
 
@@ -86,5 +92,6 @@ First public release.
 - Release binaries for Linux (static, x86_64 and aarch64) and macOS, and a
   multi-arch Docker image on GHCR.
 
-[Unreleased]: https://github.com/lqviet45/ngirx/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/lqviet45/ngirx/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/lqviet45/ngirx/releases/tag/v0.4.0
 [0.3.0]: https://github.com/lqviet45/ngirx/releases/tag/v0.3.0
