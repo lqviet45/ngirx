@@ -31,6 +31,10 @@ use ngirx_config::CacheConfig;
 
 use crate::body::{self, Body, BoxError};
 
+/// Longer host + path + query are not cached, which keeps keys (and the
+/// `Vary` set) small.
+const MAX_KEY_LEN: usize = 2048;
+
 /// Upper bound on remembered `Vary: Accept-Encoding` URLs; the set is
 /// cleared when it is reached (entries then miss once and are relearned).
 const MAX_VARIES: usize = 4096;
@@ -140,6 +144,9 @@ impl Cache {
             || h.contains_key(header::UPGRADE)
             || h.contains_key(header::RANGE)
         {
+            return None;
+        }
+        if host.len() + target.len() > MAX_KEY_LEN {
             return None;
         }
         if !self.with_cookies && h.contains_key(header::COOKIE) {
@@ -505,6 +512,8 @@ mod tests {
         assert!(c.key(&auth, "http", "h", "/a").is_none());
         let post = Request::post("/a").body(()).unwrap();
         assert!(c.key(&post, "http", "h", "/a").is_none());
+        let long = format!("/{}", "a".repeat(MAX_KEY_LEN));
+        assert!(c.key(&get(&long), "http", "h", &long).is_none());
         let cookie = Request::get("/a").header("cookie", "s=1").body(()).unwrap();
         assert!(c.key(&cookie, "http", "h", "/a").is_none());
         let nocache = Request::get("/a").header("cache-control", "no-cache").body(()).unwrap();

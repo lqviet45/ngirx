@@ -454,7 +454,8 @@ What is cached:
 - `GET` and `HEAD` requests (a `HEAD` is answered from a cached `GET`),
   keyed by scheme, host, path and query **after** rewrites. Requests with
   `Authorization`, `Cookie` (unless `cache_with_cookies = true`), `Range`,
-  `Upgrade` or `Cache-Control: no-cache / no-store` bypass the cache.
+  `Upgrade` or `Cache-Control: no-cache / no-store`, and URLs longer than
+  2048 bytes, bypass the cache.
 - Responses with status 200, 301, 308, 404 or 410 and no `Set-Cookie`.
   `Cache-Control: private`, `no-store`, `no-cache` or `max-age=0` are not
   stored. `Vary: Accept-Encoding` is handled (one entry per encoding);
