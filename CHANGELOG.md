@@ -7,6 +7,12 @@ change the config format; such changes are called out below.
 
 ## [Unreleased]
 
+### Added
+
+- `include = ["sites/*.toml"]` pulls `[[route]]` tables from other files
+  (paths relative to the including file, `*` / `?` in the file name,
+  nested includes). Errors name the included file. Reload re-reads them.
+
 ## [0.3.0]
 
 First public release.

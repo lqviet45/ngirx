@@ -116,7 +116,7 @@ impl Router {
     pub fn new(config: &Config) -> Result<Self, ConfigError> {
         let mut groups: Vec<(HostPattern, Vec<Route>)> = Vec::new();
         for (index, rc) in config.routes.iter().enumerate() {
-            let action = rc.action(index)?;
+            let action = rc.action(index).map_err(|e| rc.locate(e))?;
             let host = HostPattern::parse(rc.host.as_deref());
             let prefix = rc.path.trim_end_matches('/').to_owned();
             let pool = match &action {
@@ -136,10 +136,10 @@ impl Router {
             match groups.iter_mut().find(|(h, _)| *h == host) {
                 Some((_, routes)) => {
                     if routes.iter().any(|r| r.prefix == route.prefix) {
-                        return Err(ConfigError::Route {
+                        return Err(rc.locate(ConfigError::Route {
                             index,
                             message: format!("duplicate route for {}", route.label()),
-                        });
+                        }));
                     }
                     routes.push(route)
                 }
