@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod body;
+pub mod cache;
 pub mod compress;
 pub mod metrics;
 pub mod proxy;

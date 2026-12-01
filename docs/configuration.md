@@ -23,6 +23,7 @@ A complete, commented example is in
   - [Rewrites and redirects](#rewrites-and-redirects)
   - [Basic authentication](#basic-authentication)
   - [IP access rules](#ip-access-rules)
+  - [Response cache](#response-cache)
 - [`[compression]`](#compression)
 - [`[metrics]`](#metrics)
 - [`[tls]`](#tls)
@@ -137,6 +138,7 @@ Each `[[route]]` table is one route. A route either **proxies** (`proxy` or
 | `balance` | proxy | `"round_robin"` | `round_robin`, `least_conn` or `ip_hash`. |
 | `max_fails` | proxy | `3` | Connect errors or timeouts in a row before an upstream is skipped. `0` disables this. |
 | `fail_timeout_secs` | proxy | `10` | How long a failed upstream is skipped. |
+| `cache` | proxy | none | In-memory response cache, see [Response cache](#response-cache). |
 | `health_check` | proxy | none | Active health checks, see [Load balancing](#load-balancing). |
 | `preserve_host` | proxy | `false` | Send the client's `Host` header instead of the upstream's. |
 | `timeout_secs` | proxy | `60` | Time to wait for the upstream's response head. |
@@ -423,6 +425,56 @@ access = ["deny 10.0.0.13", "allow 10.0.0.0/8", "allow 2001:db8::/32", "deny all
 - Order of checks for a route: rate limit, rewrites and redirects, IP
   rules, basic auth. As in nginx, a client must pass both IP rules and
   basic auth when a route has both.
+
+### Response cache
+
+`[route.cache]` keeps upstream responses in memory, like a small
+`proxy_cache` without the disk:
+
+```toml
+[[route]]
+host = "blog.example.com"
+proxy = "http://127.0.0.1:2368"
+
+[route.cache]
+ttl_secs = 60        # when the upstream sends no max-age
+max_size_mb = 16     # memory cap for this route
+max_entry_kb = 1024  # bigger responses are not stored
+```
+
+| `[route.cache]` key | Default | Description |
+|---|---|---|
+| `ttl_secs` | `60` | Freshness when the upstream sends no `Cache-Control: s-maxage` / `max-age`. |
+| `max_size_mb` | `16` | Memory cap for this route's entries; the oldest are dropped first. |
+| `max_entry_kb` | `1024` | Responses larger than this pass through without being stored. |
+
+What is cached:
+
+- `GET` and `HEAD` requests (a `HEAD` is answered from a cached `GET`),
+  keyed by host, path and query **after** rewrites. Requests with
+  `Authorization`, `Range`, `Upgrade` or `Cache-Control: no-cache /
+  no-store` bypass the cache.
+- Responses with status 200, 301, 308, 404 or 410 and no `Set-Cookie`.
+  `Cache-Control: private`, `no-store`, `no-cache` or `max-age=0` are not
+  stored. `Vary: Accept-Encoding` is handled (one entry per encoding);
+  any other `Vary` is not cached.
+- `s-maxage` wins over `max-age`, which wins over `ttl_secs`. `Expires`
+  is ignored.
+
+Behavior:
+
+- The body streams to the client while it is copied; only a complete body
+  is stored.
+- Every response gets `X-Cache-Status: HIT`, `MISS` or `BYPASS`; hits
+  carry `Age`. Counts are in `ngirx_cache_requests_total{route,result}`.
+- The cache lives in memory and is emptied on reload and restart. There is
+  no purge API yet: reload to clear it.
+- Concurrent misses for the same URL all go to the upstream (no request
+  collapsing), and stale entries are not served when the upstream is down.
+- Logged-in pages: make sure the app sends `Cache-Control: private` (or a
+  `Set-Cookie`) on personalized responses, otherwise one user's page could
+  be served to another. Requests with cookies are **not** bypassed
+  automatically, like nginx.
 
 ## `[compression]`
 

@@ -26,6 +26,8 @@ pub struct RouteMetrics {
     rate_limited: AtomicU64,
     auth_failed: AtomicU64,
     access_denied: AtomicU64,
+    /// Cache lookups: hit, miss, bypass.
+    cache: [AtomicU64; 3],
 }
 
 impl RouteMetrics {
@@ -44,6 +46,15 @@ impl RouteMetrics {
 
     pub fn rate_limited(&self) {
         self.rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn cache(&self, status: crate::cache::Status) {
+        let i = match status {
+            crate::cache::Status::Hit => 0,
+            crate::cache::Status::Miss => 1,
+            crate::cache::Status::Bypass => 2,
+        };
+        self.cache[i].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn access_denied(&self) {
@@ -219,6 +230,24 @@ impl Metrics {
             let v = m.rate_limited.load(Ordering::Relaxed);
             if v > 0 {
                 let _ = writeln!(w, "ngirx_rate_limited_total{{route=\"{}\"}} {v}", escape(label));
+            }
+        }
+        header(
+            w,
+            "ngirx_cache_requests_total",
+            "counter",
+            "Response cache lookups by route and result.",
+        );
+        for (label, m) in &routes {
+            for (i, result) in ["hit", "miss", "bypass"].iter().enumerate() {
+                let v = m.cache[i].load(Ordering::Relaxed);
+                if v > 0 {
+                    let _ = writeln!(
+                        w,
+                        "ngirx_cache_requests_total{{route=\"{}\",result=\"{result}\"}} {v}",
+                        escape(label)
+                    );
+                }
             }
         }
         header(

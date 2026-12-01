@@ -144,3 +144,8 @@ index = "index.html"
 
 # Only let some addresses in (first matching rule wins, like nginx).
 # access = ["allow 127.0.0.1", "allow 10.0.0.0/8", "deny all"]
+
+# Cache upstream responses in memory (put it under a proxy route).
+# [route.cache]
+# ttl_secs = 60
+# max_size_mb = 16

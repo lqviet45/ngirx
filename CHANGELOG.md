@@ -25,6 +25,9 @@ change the config format; such changes are called out below.
   unless `pass_credentials = true`. Access logs gain a `user` field.
 - Per-route IP rules: `access = ["allow 10.0.0.0/8", "deny all"]`, first
   match wins like nginx, `403` and `ngirx_access_denied_total`.
+- `[route.cache]`: bounded in-memory response cache for proxy routes,
+  honoring `Cache-Control` and `Vary: Accept-Encoding`, `X-Cache-Status`
+  header and `ngirx_cache_requests_total`.
 
 ## [0.3.0]
 
