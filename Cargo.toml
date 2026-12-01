@@ -30,7 +30,7 @@ http = "1"
 http-body-util = "0.1"
 httpdate = "1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "client-legacy", "http1", "http2"] }
 mime_guess = "2"
 percent-encoding = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }

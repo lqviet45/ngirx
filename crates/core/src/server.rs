@@ -16,6 +16,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
 use ngirx_config::rewrite::{RequestVars, Rewritten};
 use ngirx_config::{CompressionConfig, Config, ConfigError, RouteAction, TlsConfig};
 use ngirx_tls::acme::{self, Challenges};
@@ -109,6 +110,8 @@ struct Fixed {
     shutdown_timeout: Duration,
     http2_max_concurrent_streams: u32,
     streams: Vec<ngirx_config::StreamConfig>,
+    /// `server.h2c`: HTTP/2 with prior knowledge on the plain listener.
+    h2c: bool,
 }
 
 impl Fixed {
@@ -125,6 +128,7 @@ impl Fixed {
                 .as_ref()
                 .map_or(100, |t| t.http2_max_concurrent_streams),
             streams: config.streams.clone(),
+            h2c: config.server.h2c,
         }
     }
 }
@@ -422,6 +426,23 @@ impl Server {
             tasks.spawn(stream.serve(tasks.clone(), stop.clone()));
         }
 
+        // With `server.h2c`, the plain listener detects the HTTP/2 preface
+        // and serves either protocol.
+        let auto = fixed.h2c.then(|| {
+            let mut b = auto::Builder::new(TokioExecutor::new());
+            b.http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(fixed.header_read_timeout)
+                .keep_alive(true);
+            b.http2()
+                .timer(TokioTimer::new())
+                .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
+                .max_concurrent_streams(fixed.http2_max_concurrent_streams)
+                .keep_alive_interval(Some(Duration::from_secs(60)))
+                .keep_alive_timeout(Duration::from_secs(20));
+            Arc::new(b)
+        });
+
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
@@ -430,8 +451,18 @@ impl Server {
                     self.shared.metrics.connection_accepted(Listener::Http);
                     let shared = self.shared.clone();
                     let svc = service_fn(move |req| handle(shared.clone(), req, remote, Scheme::Http));
-                    let conn = h1.serve_connection(TokioIo::new(stream), svc).with_upgrades();
                     let stop = stop.clone();
+                    if let Some(auto) = &auto {
+                        let auto = auto.clone();
+                        tasks.spawn(async move {
+                            let conn = auto.serve_connection_with_upgrades(TokioIo::new(stream), svc);
+                            if let Err(e) = drive(conn, stop, |c| c.graceful_shutdown()).await {
+                                tracing::debug!(%remote, error = %e, "connection closed with error");
+                            }
+                        });
+                        continue;
+                    }
+                    let conn = h1.serve_connection(TokioIo::new(stream), svc).with_upgrades();
                     tasks.spawn(async move {
                         if let Err(e) = drive(conn, stop, |c| c.graceful_shutdown()).await {
                             tracing::debug!(%remote, error = %e, "connection closed with error");
@@ -836,6 +867,7 @@ async fn handle(
                             proxy.preserve_host,
                             proxy.timeout,
                             peer,
+                            proxy.http2,
                         )
                         .await;
                     pool.report(pick.target(), !is_upstream_failure(&result));
@@ -859,6 +891,7 @@ async fn handle(
                                     proxy.preserve_host,
                                     proxy.timeout,
                                     peer,
+                                    proxy.http2,
                                 )
                                 .await;
                             pool.report(retry.target(), !is_upstream_failure(&result));

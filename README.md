@@ -52,7 +52,8 @@ root = "/var/www/example.com"
   the background
 - **Static files** with index files, MIME types, conditional requests and
   path traversal protection
-- **WebSocket** proxying, nothing to configure
+- **WebSocket** proxying, nothing to configure, and **gRPC** (HTTP/2 to
+  upstreams, trailers, optional h2c listener)
 - **Rewrites and redirects** with regex rules, redirect routes and a
   one-line HTTP to HTTPS redirect
 - **gzip / brotli** compression, streamed with bounded memory
@@ -126,11 +127,11 @@ Done:
 - [x] Hot reload, WebSocket, gzip / brotli *(0.2)*
 - [x] Load balancing and health checks, rate limiting *(0.3)*
 - [x] Prometheus metrics, automatic certificates via ACME HTTP-01 *(0.3)*
-- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth, IP allow / deny, response cache, TCP / UDP streams *(unreleased)*
+- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth, IP allow / deny, response cache, TCP / UDP streams, gRPC *(unreleased)*
 
 Planned, roughly in priority order:
 
-- [ ] HTTPS and HTTP/2 to upstreams
+- [ ] HTTPS to upstreams (cleartext HTTP/2 is done)
 - [ ] Trusted `X-Forwarded-For` from known proxies (for rate limits behind a CDN)
 - [ ] SPA fallback (`try_files`), range requests and `ETag` for static files
 - [ ] Header rules (add / remove request and response headers)

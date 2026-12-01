@@ -20,6 +20,7 @@ A complete, commented example is in
   - [Rate limiting](#rate-limiting)
   - [Static routes](#static-routes)
   - [WebSocket](#websocket)
+  - [gRPC](#grpc)
   - [Rewrites and redirects](#rewrites-and-redirects)
   - [Basic authentication](#basic-authentication)
   - [IP access rules](#ip-access-rules)
@@ -98,6 +99,7 @@ header_read_timeout_secs = 30
 | `workers` | `0` | Worker threads. `0` means one per CPU core. On a small VPS, 1 or 2 is plenty. |
 | `shutdown_timeout_secs` | `30` | On SIGTERM / Ctrl-C, how long to wait for requests in flight before exiting. |
 | `header_read_timeout_secs` | `30` | Time a client has to send the request headers. Protects against slow clients holding connections. |
+| `h2c` | `false` | Also accept cleartext HTTP/2 (prior knowledge) on `listen`, e.g. for gRPC clients without TLS. HTTP/1.1 keeps working. |
 
 ## `[log]`
 
@@ -142,6 +144,7 @@ Each `[[route]]` table is one route. A route either **proxies** (`proxy` or
 | `fail_timeout_secs` | proxy | `10` | How long a failed upstream is skipped. |
 | `cache` | proxy | none | In-memory response cache, see [Response cache](#response-cache). |
 | `health_check` | proxy | none | Active health checks, see [Load balancing](#load-balancing). |
+| `upstream_http2` | proxy | `false` | Talk to the upstreams over cleartext HTTP/2 (h2c). Needed for gRPC. |
 | `preserve_host` | proxy | `false` | Send the client's `Host` header instead of the upstream's. |
 | `timeout_secs` | proxy | `60` | Time to wait for the upstream's response head. |
 | `rewrite` | all | none | Regex rewrite / redirect rules, see [Rewrites and redirects](#rewrites-and-redirects). |
@@ -292,7 +295,9 @@ index = "index.html"
 Proxy routes pass HTTP/1.1 `Upgrade` requests (WebSocket, or anything else
 using `Connection: upgrade`) to the upstream on a dedicated connection.
 After the upstream answers `101 Switching Protocols`, bytes are copied both
-ways until either side closes. Nothing to configure:
+ways until either side closes. An upgrade to `h2c` is never passed on (it
+would let clients reach any upstream path past routing and access rules);
+such requests are forwarded as plain requests. Nothing to configure:
 
 ```toml
 [[route]]
@@ -303,6 +308,35 @@ proxy = "http://127.0.0.1:3000"
 `timeout_secs` applies to the upgrade handshake only, not to the open
 connection. Over HTTP/2, browsers open a separate HTTP/1.1 connection for
 WebSockets (NgirX does not offer RFC 8441 extended CONNECT).
+
+### gRPC
+
+gRPC runs over HTTP/2 with trailers. NgirX proxies it when the route talks
+HTTP/2 to the backend:
+
+```toml
+[server]
+h2c = true                # only for clients without TLS
+
+[[route]]
+host = "api.example.com"
+proxy = "http://127.0.0.1:50051"
+upstream_http2 = true     # h2c to the gRPC server
+timeout_secs = 3600       # time to the response head; streams may run longer
+```
+
+- Clients reach NgirX over HTTPS (HTTP/2 via ALPN, the usual case) or, with
+  `server.h2c = true`, over cleartext HTTP/2 on the plain listener.
+- Upstreams are reached over cleartext HTTP/2 with prior knowledge; one
+  connection per upstream carries many calls. TLS to upstreams is not
+  supported yet.
+- `te: trailers` is passed on and response trailers (`grpc-status`,
+  `grpc-message`) come back unchanged; unary and streaming calls work.
+- `timeout_secs` limits the wait for the response headers only.
+- Load balancing, health checks (they use HTTP/1.1 `GET`, so point them at
+  an HTTP endpoint or leave them off), rate limits, IP rules and basic
+  auth apply as for other routes. The cache never stores gRPC calls (they
+  are `POST`).
 
 ### Rewrites and redirects
 
@@ -630,7 +664,7 @@ How certificates are chosen and how ACME works is described in
 | Applied on reload | Needs a restart |
 |---|---|
 | `[[route]]` (all keys), `include` and the included files | `server.listen`, `tls.listen`, `metrics.listen`, adding or removing `[tls]` / `[metrics]`, any `[[stream]]` change (a reload that changes these is refused) |
-| `[compression]` | `server.workers`, `server.shutdown_timeout_secs`, `server.header_read_timeout_secs` |
+| `[compression]` | `server.workers`, `server.h2c`, `server.shutdown_timeout_secs`, `server.header_read_timeout_secs` |
 | `log.access_log` | `log.level`, `log.format` |
 | `[[tls.cert]]`, `[tls.acme]` | `tls.http2_max_concurrent_streams` |
 | `tls.http2`, `tls.handshake_timeout_secs`, `tls.redirect_http`, `tls.redirect_port` | |
