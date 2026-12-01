@@ -26,12 +26,16 @@
 //! key = "/etc/ngirx/example.com/privkey.pem"
 //! ```
 
+pub mod rewrite;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use http::Uri;
 use serde::Deserialize;
+
+pub use rewrite::{RewriteConfig, RewriteRule, Template};
 
 /// Errors produced while loading or validating a config file.
 #[derive(Debug, thiserror::Error)]
@@ -156,6 +160,16 @@ pub struct TlsConfig {
     /// Maximum time for the TLS handshake, in seconds. Default 10.
     #[serde(default = "default_handshake_timeout")]
     pub handshake_timeout_secs: u64,
+    /// Answer every request on the plain HTTP listener with a `301` to the
+    /// same URL on HTTPS (ACME challenges are still answered). Default
+    /// `false`.
+    #[serde(default)]
+    pub redirect_http: bool,
+    /// Port put in `redirect_http` URLs. Default: the port of `listen`.
+    /// Set it when clients reach HTTPS on another port than NgirX listens
+    /// on, e.g. behind Docker's `-p 443:8443` (then `redirect_port = 443`).
+    #[serde(default)]
+    pub redirect_port: Option<u16>,
     /// Certificates, one table per certificate/key pair.
     #[serde(default, rename = "cert")]
     pub certs: Vec<CertConfig>,
@@ -544,6 +558,17 @@ pub struct RouteConfig {
     /// Upstream request timeout in seconds (proxy routes only).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Answer every request with a redirect to this URL, which may use
+    /// `$scheme`, `$host`, `$request_uri`, `$uri` and `$query`
+    /// (e.g. `https://example.com$request_uri`). Instead of `proxy`/`root`.
+    #[serde(default)]
+    pub redirect: Option<String>,
+    /// Status for `redirect`: 301 (default), 302, 303, 307 or 308.
+    #[serde(default)]
+    pub redirect_code: Option<u16>,
+    /// Regex rewrite rules, tried in order; the first match applies.
+    #[serde(default)]
+    pub rewrite: Vec<RewriteConfig>,
     /// The included file this route came from and its position there;
     /// `None` for routes in the main file. Used in error messages.
     #[serde(skip)]
@@ -683,6 +708,7 @@ pub struct ProxyAction {
 pub enum RouteAction {
     Proxy(ProxyAction),
     Static { root: PathBuf, index: String },
+    Redirect { to: Template, code: u16 },
 }
 
 /// Default for `max_fails`.
@@ -724,6 +750,11 @@ impl RouteConfig {
         }
     }
 
+    /// Compiles the route's `[[route.rewrite]]` rules.
+    pub fn rewrite_rules(&self) -> Result<Vec<RewriteRule>, String> {
+        self.rewrite.iter().map(RewriteRule::compile).collect()
+    }
+
     /// Validates the route and resolves it into an action.
     pub fn action(&self, index: usize) -> Result<RouteAction, ConfigError> {
         let err = |message: String| ConfigError::Route { index, message };
@@ -751,6 +782,32 @@ impl RouteConfig {
         if let Some(rl) = &self.rate_limit {
             rl.validate().map_err(err)?;
         }
+        self.rewrite_rules().map_err(err)?;
+
+        if let Some(to) = &self.redirect {
+            let others = self.proxy.is_some()
+                || self.upstreams.is_some()
+                || self.root.is_some()
+                || self.index.is_some()
+                || self.preserve_host
+                || self.timeout_secs.is_some()
+                || self.balance.is_some()
+                || self.max_fails.is_some()
+                || self.fail_timeout_secs.is_some()
+                || self.health_check.is_some();
+            if others {
+                return Err(err(
+                    "a `redirect` route cannot also set proxy or static options".into()
+                ));
+            }
+            let code = self.redirect_code.unwrap_or(301);
+            rewrite::check_redirect_code(code).map_err(err)?;
+            let to = Template::parse(to, None).map_err(err)?;
+            return Ok(RouteAction::Redirect { to, code });
+        }
+        if self.redirect_code.is_some() {
+            return Err(err("`redirect_code` needs `redirect`".into()));
+        }
 
         let proxy_list: Option<Vec<&str>> = match (&self.proxy, &self.upstreams) {
             (Some(_), Some(_)) => {
@@ -772,7 +829,9 @@ impl RouteConfig {
 
         match (proxy_list, &self.root) {
             (Some(_), Some(_)) => Err(err("set either `proxy` or `root`, not both".into())),
-            (None, None) => Err(err("one of `proxy`, `upstreams` or `root` is required".into())),
+            (None, None) => {
+                Err(err("one of `proxy`, `upstreams`, `root` or `redirect` is required".into()))
+            }
             (Some(urls), None) => {
                 let mut upstreams = Vec::with_capacity(urls.len());
                 for url in urls {
@@ -1419,5 +1478,32 @@ mod tests {
         assert_eq!(Config::from_file(&main).unwrap().routes.len(), 1);
         std::fs::write(&main, "include = [\"*/a.toml\"]\n[[route]]\nroot = \".\"\n").unwrap();
         assert!(Config::from_file(&main).unwrap_err().to_string().contains("file name"));
+    }
+
+    #[test]
+    fn parses_redirects_and_rewrites() {
+        let cfg = Config::from_toml(
+            "[[route]]\nredirect = \"https://$host$request_uri\"\n\
+             [[route]]\npath = \"/a\"\nroot = \".\"\n\
+             [[route.rewrite]]\nmatch = \"^/a/(.*)$\"\nto = \"/b/$1\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            cfg.routes[0].action(0).unwrap(),
+            RouteAction::Redirect { code: 301, .. }
+        ));
+        assert_eq!(cfg.routes[1].rewrite_rules().unwrap().len(), 1);
+
+        let bad = [
+            ("redirect = \"/x\"\nroot = \".\"", "cannot also set"),
+            ("redirect = \"/x\"\nredirect_code = 200", "must be 301"),
+            ("redirect = \"$nope\"", "unknown variable"),
+            ("root = \".\"\nredirect_code = 301", "needs `redirect`"),
+            ("root = \".\"\n[[route.rewrite]]\nmatch = \"(\"\nto = \"/\"", "valid regex"),
+        ];
+        for (route, want) in bad {
+            let e = route_error(&format!("[[route]]\n{route}\n"));
+            assert!(e.contains(want), "{route}: {e}");
+        }
     }
 }

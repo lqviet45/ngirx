@@ -260,6 +260,8 @@ mod tests {
             http2,
             http2_max_concurrent_streams: 100,
             handshake_timeout_secs: 10,
+            redirect_http: false,
+            redirect_port: None,
             certs,
             acme: None,
         }
