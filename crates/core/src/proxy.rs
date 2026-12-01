@@ -1,5 +1,6 @@
 //! Reverse proxy. Clients may speak HTTP/1.1 or HTTP/2; upstreams are
-//! always reached over pooled HTTP/1.1.
+//! reached over pooled HTTP/1.1, or cleartext HTTP/2 (h2c) for routes with
+//! `upstream_http2` (gRPC). Trailers are passed through either way.
 //!
 //! HTTP/1.1 `Upgrade` requests (WebSocket and friends) get their own
 //! upstream connection; after a `101 Switching Protocols` the two sockets
@@ -86,10 +87,12 @@ impl std::fmt::Display for ProxyError {
     }
 }
 
-/// A pooled HTTP/1.1 client shared by every proxy route.
+/// Pooled upstream clients shared by every proxy route.
 #[derive(Clone)]
 pub struct Proxy {
     client: Client<HttpConnector, Body>,
+    /// HTTP/2 with prior knowledge, for `upstream_http2` routes.
+    h2_client: Client<HttpConnector, Body>,
 }
 
 impl Default for Proxy {
@@ -106,12 +109,21 @@ impl Proxy {
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(64)
+            .build(connector.clone());
+        // One HTTP/2 connection per upstream carries many requests.
+        let h2_client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .http2_only(true)
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(20))
+            .timer(hyper_util::rt::TokioTimer::new())
             .build(connector);
-        Self { client }
+        Self { client, h2_client }
     }
 
     /// Forwards `req` to `upstream`, using `path` (already rewritten by the
     /// router) as the request path.
+    #[allow(clippy::too_many_arguments)]
     pub async fn forward(
         &self,
         mut req: Request<Body>,
@@ -120,6 +132,7 @@ impl Proxy {
         preserve_host: bool,
         timeout: Duration,
         peer: Peer,
+        http2: bool,
     ) -> Result<Response<Body>, ProxyError> {
         let uri = upstream_uri(upstream, path, req.uri().query()).map_err(ProxyError::BadUri)?;
         // HTTP/2 clients send `:authority` (kept in the URI) instead of `Host`.
@@ -128,12 +141,22 @@ impl Proxy {
                 req.uri().authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok())
             });
 
-        let upgrade = (req.version() == http::Version::HTTP_11)
+        let upgrade = (req.version() == http::Version::HTTP_11 && !http2)
             .then(|| upgrade_protocol(req.headers()))
             .flatten();
+        // gRPC needs `te: trailers` end to end; it is the one TE value
+        // HTTP/2 allows.
+        let te_trailers = http2
+            && req.headers().get_all(header::TE).iter().any(|v| {
+                v.to_str()
+                    .is_ok_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("trailers")))
+            });
 
         let headers = req.headers_mut();
         strip_hop_by_hop(headers);
+        if te_trailers {
+            headers.insert(header::TE, HeaderValue::from_static("trailers"));
+        }
         append_forwarded_for(headers, peer.addr);
         headers.insert(&X_FORWARDED_PROTO, HeaderValue::from_static(peer.scheme.as_str()));
         if let Some(host) = &original_host {
@@ -150,7 +173,7 @@ impl Proxy {
         } else if let Some(host) = original_host {
             headers.insert(header::HOST, host);
         }
-        *req.version_mut() = http::Version::HTTP_11;
+        *req.version_mut() = if http2 { http::Version::HTTP_2 } else { http::Version::HTTP_11 };
 
         if let Some(protocol) = upgrade {
             let headers = req.headers_mut();
@@ -161,7 +184,8 @@ impl Proxy {
         }
 
         *req.uri_mut() = uri;
-        let res = match tokio::time::timeout(timeout, self.client.request(req)).await {
+        let client = if http2 { &self.h2_client } else { &self.client };
+        let res = match tokio::time::timeout(timeout, client.request(req)).await {
             Err(_) => return Err(ProxyError::Timeout),
             Ok(Err(e)) => return Err(ProxyError::Upstream(e)),
             Ok(Ok(res)) => res,

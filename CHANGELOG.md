@@ -30,6 +30,9 @@ change the config format; such changes are called out below.
   header and `ngirx_cache_requests_total`.
 - `[[stream]]`: raw TCP and UDP forwarding with round robin upstreams,
   failover on connect errors, idle timeouts and IP rules.
+- gRPC proxying: `upstream_http2 = true` talks h2c to upstreams with
+  trailers passed through; `[server] h2c = true` accepts cleartext HTTP/2
+  next to HTTP/1.1.
 
 ## [0.3.0]
 

@@ -213,6 +213,10 @@ pub struct ServerConfig {
     /// Maximum time to read the request head from a client, in seconds.
     #[serde(default = "default_header_read_timeout")]
     pub header_read_timeout_secs: u64,
+    /// Accept cleartext HTTP/2 (h2c, prior knowledge) on `listen` next to
+    /// HTTP/1.1, e.g. for gRPC clients without TLS. Default `false`.
+    #[serde(default)]
+    pub h2c: bool,
 }
 
 impl Default for ServerConfig {
@@ -222,6 +226,7 @@ impl Default for ServerConfig {
             workers: 0,
             shutdown_timeout_secs: default_shutdown_timeout(),
             header_read_timeout_secs: default_header_read_timeout(),
+            h2c: false,
         }
     }
 }
@@ -677,6 +682,10 @@ pub struct RouteConfig {
     /// Upstream request timeout in seconds (proxy routes only).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Talk to the upstreams over cleartext HTTP/2 (h2c) instead of
+    /// HTTP/1.1. Needed for gRPC backends. Default `false`.
+    #[serde(default)]
+    pub upstream_http2: bool,
     /// Answer every request with a redirect to this URL, which may use
     /// `$scheme`, `$host`, `$request_uri`, `$uri` and `$query`
     /// (e.g. `https://example.com$request_uri`). Instead of `proxy`/`root`.
@@ -952,6 +961,8 @@ pub struct ProxyAction {
     pub max_fails: u32,
     pub fail_timeout: Duration,
     pub health_check: Option<HealthCheckConfig>,
+    /// Use HTTP/2 (h2c) to the upstreams.
+    pub http2: bool,
 }
 
 /// What a validated route does with a request.
@@ -1055,7 +1066,8 @@ impl RouteConfig {
                 || self.balance.is_some()
                 || self.max_fails.is_some()
                 || self.fail_timeout_secs.is_some()
-                || self.health_check.is_some();
+                || self.health_check.is_some()
+                || self.upstream_http2;
             if others {
                 return Err(err(
                     "a `redirect` route cannot also set proxy or static options".into()
@@ -1138,12 +1150,17 @@ impl RouteConfig {
                     max_fails,
                     fail_timeout,
                     health_check: self.health_check.clone(),
+                    http2: self.upstream_http2,
                 }))
             }
             (None, Some(root)) => {
-                if self.preserve_host || self.timeout_secs.is_some() || lb_options_set {
+                if self.preserve_host
+                    || self.timeout_secs.is_some()
+                    || self.upstream_http2
+                    || lb_options_set
+                {
                     return Err(err("`preserve_host`, `timeout_secs`, `balance`, `max_fails`, \
-                         `fail_timeout_secs` and `health_check` only apply to proxy routes"
+                         `fail_timeout_secs`, `health_check` and `upstream_http2` only apply to proxy routes"
                         .into()));
                 }
                 let index = self.index.clone().unwrap_or_else(|| "index.html".into());

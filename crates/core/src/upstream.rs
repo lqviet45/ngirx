@@ -299,6 +299,7 @@ mod tests {
             max_fails: 2,
             fail_timeout: Duration::from_secs(60),
             health_check: None,
+            http2: false,
         })
     }
 

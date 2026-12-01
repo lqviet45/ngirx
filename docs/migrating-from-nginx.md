@@ -21,6 +21,7 @@ everything has an equivalent; see [What is missing](#what-is-missing).
 | `allow 10.0.0.0/8; deny all;` | `access = ["allow 10.0.0.0/8", "deny all"]` |
 | `proxy_cache zone; proxy_cache_valid 200 1m;` | `[route.cache] ttl_secs = 60` (in memory) |
 | `stream { server { listen 5432; proxy_pass db; } }` | `[[stream]] listen = "0.0.0.0:5432"`, `upstreams = ["db:5432"]` (`protocol = "udp"` for UDP) |
+| `grpc_pass grpc://127.0.0.1:50051;` | `proxy = "http://127.0.0.1:50051"`, `upstream_http2 = true` |
 | `nginx -t` | `ngirx check` |
 | `nginx -s reload` | `systemctl reload ngirx` or `kill -HUP` |
 | `access_log` / `error_log` | stdout, `[log] format = "text"` or `"json"` |
@@ -207,7 +208,7 @@ Refused requests get `429` (nginx defaults to `503`) with `Retry-After`.
 
 Not supported yet (some are on the [roadmap](../README.md#roadmap)):
 
-- HTTPS or HTTP/2 to upstreams (`proxy_pass https://`)
+- HTTPS to upstreams (`proxy_pass https://`, `grpcs://`)
 - Regex locations (`location ~ ...`; use prefix routes plus `[[route.rewrite]]`), `return` with a body or non-redirect status
 - `try_files`, custom error pages, range requests, `ETag` for static files
 - Header manipulation (`add_header`, `proxy_set_header` other than `Host`)
