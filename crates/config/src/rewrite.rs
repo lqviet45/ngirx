@@ -192,6 +192,19 @@ enum Start {
     Unknown,
 }
 
+/// Makes a redirect target safe to send: a relative location starting with
+/// several `/` or `\` (e.g. `//evil.com` from a request for `//evil.com/`)
+/// would be read by browsers as another host, so the run is collapsed to
+/// one `/`.
+pub fn safe_location(location: String) -> String {
+    let rest = location.trim_start_matches(['/', '\\']);
+    if location.len() - rest.len() > 1 || location.starts_with('\\') {
+        format!("/{rest}")
+    } else {
+        location
+    }
+}
+
 /// Redirect statuses accepted in the config.
 pub fn check_redirect_code(code: u16) -> Result<(), String> {
     match code {
@@ -269,7 +282,7 @@ impl RewriteRule {
                     location.push('?');
                     location.push_str(&q);
                 }
-                Rewritten::Redirect { location, code }
+                Rewritten::Redirect { location: safe_location(location), code }
             }
             None => {
                 // Validation makes sure `to` starts with a path; this only
@@ -372,5 +385,21 @@ mod tests {
         // Expansions that might not be a path cannot be internal rewrites.
         assert!(err("^/go/(.*)$", "$1", None).contains("must start with '/'"));
         assert!(err("^/(.*)$", "$host/x", None).contains("must start with '/'"));
+    }
+
+    #[test]
+    fn no_open_redirect() {
+        let r = rule("^/(.*)/$", "/$1", Some(301));
+        for path in ["//evil.com/", "///evil.com/", "/\\evil.com/", "/\\/evil.com/"] {
+            let out = r.apply(&RequestVars { path, query: None, ..VARS });
+            assert_eq!(
+                out,
+                Some(Rewritten::Redirect { location: "/evil.com".into(), code: 301 }),
+                "{path}"
+            );
+        }
+        assert_eq!(safe_location("/a//b".into()), "/a//b");
+        assert_eq!(safe_location("https://x/".into()), "https://x/");
+        assert_eq!(safe_location("\\x".into()), "/x");
     }
 }

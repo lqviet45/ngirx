@@ -727,9 +727,10 @@ async fn handle(
             }
             let rewritten = rewritten.unwrap_or_else(|| route.rewrite_path(&path).into_owned());
             match &route.action {
-                RouteAction::Redirect { to, code } => {
-                    redirect_response(&to.expand(&vars, &[]), *code)
-                }
+                RouteAction::Redirect { to, code } => redirect_response(
+                    &ngirx_config::rewrite::safe_location(to.expand(&vars, &[])),
+                    *code,
+                ),
                 RouteAction::Proxy(proxy) => {
                     let pool = route.pool.as_ref().expect("proxy routes always have a pool");
                     let peer = Peer { addr: remote, scheme };
