@@ -127,7 +127,7 @@ docker run -d --name ngirx --restart unless-stopped \
   -p 80:8080 -p 443:8443 \
   -v "$PWD/ngirx.toml:/etc/ngirx/ngirx.toml:ro" \
   -v ngirx-data:/var/lib/ngirx \
-  ghcr.io/lqviet45/ngirx:0.3
+  ghcr.io/lqviet45/ngirx:0.4
 
 docker kill -s HUP ngirx      # reload the config
 docker logs -f ngirx

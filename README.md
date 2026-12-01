@@ -127,7 +127,7 @@ Done:
 - [x] Hot reload, WebSocket, gzip / brotli *(0.2)*
 - [x] Load balancing and health checks, rate limiting *(0.3)*
 - [x] Prometheus metrics, automatic certificates via ACME HTTP-01 *(0.3)*
-- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth, IP allow / deny, response cache, TCP / UDP streams, gRPC *(unreleased)*
+- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth, IP allow / deny, response cache, TCP / UDP streams, gRPC *(0.4)*
 
 Planned, roughly in priority order:
 
