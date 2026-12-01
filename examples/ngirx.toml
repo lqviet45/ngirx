@@ -135,3 +135,9 @@ index = "index.html"
 # [[route.rewrite]]
 # match = "^/api/v1/(.*)$"
 # to = "/v2/$1"
+
+# Password-protect a route (bcrypt hashes: `htpasswd -nB alice` or
+# `echo 'pw' | ngirx hash-password`). Put it under the route it protects.
+# [route.basic_auth]
+# realm = "Admin"
+# htpasswd = "/etc/ngirx/admin.htpasswd"

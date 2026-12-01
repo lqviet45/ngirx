@@ -28,10 +28,20 @@ enum Command {
     Run,
     /// Validate the config file and exit.
     Check,
+    /// Read a password from stdin and print a bcrypt hash for
+    /// `[route.basic_auth]` (`user:<hash>`).
+    HashPassword {
+        /// bcrypt cost (4-31). Each step doubles the time per check.
+        #[arg(long, default_value_t = 10)]
+        cost: u32,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Some(Command::HashPassword { cost }) = cli.command {
+        return hash_password(cost);
+    }
     let config = Config::from_file(&cli.config)
         .with_context(|| format!("loading {}", cli.config.display()))?;
 
@@ -51,7 +61,24 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Run => run(config, cli.config),
+        Command::HashPassword { .. } => unreachable!("handled before loading the config"),
     }
+}
+
+fn hash_password(cost: u32) -> anyhow::Result<()> {
+    use std::io::BufRead as _;
+    if !(4..=31).contains(&cost) {
+        anyhow::bail!("--cost must be between 4 and 31");
+    }
+    eprintln!("Password (read from stdin, one line):");
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).context("reading the password")?;
+    let password = line.trim_end_matches(['\r', '\n']);
+    if password.is_empty() {
+        anyhow::bail!("empty password");
+    }
+    println!("{}", bcrypt::hash(password, cost).context("hashing")?);
+    Ok(())
 }
 
 fn run(config: Config, path: PathBuf) -> anyhow::Result<()> {

@@ -25,6 +25,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::auth::AuthResult;
 use crate::body::{self, Body};
 use crate::compress;
 use crate::metrics::{Listener, Metrics};
@@ -661,6 +662,7 @@ async fn handle(
 
     let mut route_label = String::from("-");
     let mut upstream_label = String::from("-");
+    let mut auth_user = String::from("-");
 
     if scheme == Scheme::Http && state.redirect_http && !host.is_empty() {
         let pq = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
@@ -726,6 +728,34 @@ async fn handle(
                 }
             }
             let rewritten = rewritten.unwrap_or_else(|| route.rewrite_path(&path).into_owned());
+            // Like nginx, rewrites and redirects run before access checks.
+            if let (Some(auth), false) =
+                (&route.auth, matches!(route.action, RouteAction::Redirect { .. }))
+            {
+                match auth.check(req.headers()).await {
+                    AuthResult::Ok(user) => {
+                        if !auth.pass_credentials() {
+                            req.headers_mut().remove(header::AUTHORIZATION);
+                        }
+                        auth_user = user;
+                    }
+                    AuthResult::Denied => {
+                        if let Some(m) = &route.metrics {
+                            m.auth_failed();
+                        }
+                        let mut res = body::status_response(StatusCode::UNAUTHORIZED);
+                        res.headers_mut().insert(header::WWW_AUTHENTICATE, auth.challenge());
+                        break 'route res;
+                    }
+                    AuthResult::Busy => {
+                        tracing::warn!(%remote, route = %route_label, "too many password checks at once, answering 503");
+                        let mut res = body::status_response(StatusCode::SERVICE_UNAVAILABLE);
+                        res.headers_mut()
+                            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                        break 'route res;
+                    }
+                }
+            }
             match &route.action {
                 RouteAction::Redirect { to, code } => redirect_response(
                     &ngirx_config::rewrite::safe_location(to.expand(&vars, &[])),
@@ -838,6 +868,7 @@ async fn handle(
             latency_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
             route = %route_label,
             upstream = %upstream_label,
+            user = %auth_user,
             user_agent = %user_agent,
         );
     }
