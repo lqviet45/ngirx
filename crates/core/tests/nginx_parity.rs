@@ -510,6 +510,8 @@ async fn path_tricks_do_not_bypass_route_rules() {
         "//admin/x",
         "/x/%2e%2e/admin",
         "/.well-known/acme-challenge/../../admin/x",
+        "/admin;jsessionid=1/x",
+        "/x;y/../admin",
         "/./admin",
     ] {
         assert_eq!(raw_status(a, p).await, 403, "{p}");

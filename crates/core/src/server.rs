@@ -653,6 +653,15 @@ fn is_upstream_failure<T>(result: &Result<T, ProxyError>) -> bool {
     )
 }
 
+/// Removes `;params` from every path segment, for routing only.
+fn strip_path_params(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.contains(';') {
+        return path.into();
+    }
+    let segments: Vec<&str> = path.split('/').map(|s| s.split(';').next().unwrap_or("")).collect();
+    segments.join("/").into()
+}
+
 /// `Content-Length` of a request, when present and valid.
 fn content_length(headers: &http::HeaderMap) -> Option<u64> {
     headers.get(header::CONTENT_LENGTH)?.to_str().ok()?.trim().parse().ok()
@@ -800,7 +809,9 @@ async fn handle(
         remote_addr: remote.ip(),
         server_port,
     };
-    let found = state.router.find(&host, &path);
+    // Java servers (Tomcat, Keycloak) ignore `;params` in path segments, so
+    // `/admin;x` must be routed like `/admin`. The upstream still gets them.
+    let found = state.router.find(&host, &strip_path_params(&path));
     // Rate limiting runs before any work for the route (exactly once).
     let refused = found.and_then(|r| r.limiter.as_ref()).and_then(|l| l.check(remote.ip()).err());
     let res = match found {
