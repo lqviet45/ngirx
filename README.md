@@ -57,6 +57,8 @@ root = "/var/www/example.com"
   one-line HTTP to HTTPS redirect
 - **gzip / brotli** compression, streamed with bounded memory
 - **Rate limiting** per client IP and route, `429` with `Retry-After`
+- **TCP / UDP forwarding** (`[[stream]]`) for databases, DNS, game
+  servers
 - **Response cache** in memory, bounded per route, honoring
   `Cache-Control`
 - **Basic auth** per route with bcrypt htpasswd files, and IP
@@ -124,7 +126,7 @@ Done:
 - [x] Hot reload, WebSocket, gzip / brotli *(0.2)*
 - [x] Load balancing and health checks, rate limiting *(0.3)*
 - [x] Prometheus metrics, automatic certificates via ACME HTTP-01 *(0.3)*
-- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth, IP allow / deny, response cache *(unreleased)*
+- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth, IP allow / deny, response cache, TCP / UDP streams *(unreleased)*
 
 Planned, roughly in priority order:
 

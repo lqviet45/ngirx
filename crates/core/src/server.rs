@@ -32,6 +32,7 @@ use crate::compress;
 use crate::metrics::{Listener, Metrics};
 use crate::proxy::{Peer, Proxy, ProxyError};
 use crate::router::{normalize_host, Router};
+use crate::stream::StreamListener;
 use crate::upstream;
 use crate::SERVER_HEADER;
 
@@ -107,6 +108,7 @@ struct Fixed {
     header_read_timeout: Duration,
     shutdown_timeout: Duration,
     http2_max_concurrent_streams: u32,
+    streams: Vec<ngirx_config::StreamConfig>,
 }
 
 impl Fixed {
@@ -122,6 +124,7 @@ impl Fixed {
                 .tls
                 .as_ref()
                 .map_or(100, |t| t.http2_max_concurrent_streams),
+            streams: config.streams.clone(),
         }
     }
 }
@@ -197,6 +200,7 @@ pub struct Server {
     listener: TcpListener,
     tls_listener: Option<TcpListener>,
     metrics_listener: Option<TcpListener>,
+    streams: Vec<StreamListener>,
     shared: Arc<Shared>,
 }
 
@@ -294,6 +298,9 @@ impl Reloader {
         if tls_listen != fixed.tls_listen {
             return Err(ReloadError::NeedsRestart("tls.listen (or enabling/disabling TLS)".into()));
         }
+        if config.streams != fixed.streams {
+            return Err(ReloadError::NeedsRestart("[[stream]]".into()));
+        }
         let metrics_listen = config.metrics.as_ref().map(|m| m.listen);
         if metrics_listen != fixed.metrics_listen {
             return Err(ReloadError::NeedsRestart(
@@ -341,6 +348,10 @@ impl Server {
             Some(addr) => Some(bind_listener(addr).map_err(|e| BindError::Io(addr, e))?),
             None => None,
         };
+        let mut streams = Vec::with_capacity(fixed.streams.len());
+        for s in &fixed.streams {
+            streams.push(StreamListener::bind(s).await.map_err(|e| BindError::Io(s.listen, e))?);
+        }
         let shared = Arc::new(Shared {
             state: ArcSwap::from_pointee(state),
             tls: ArcSwapOption::new(tls),
@@ -353,7 +364,7 @@ impl Server {
             acme_stop: Mutex::new(None),
         });
         start_acme(&shared, config.tls.as_ref());
-        Ok(Self { listener, tls_listener, metrics_listener, shared })
+        Ok(Self { listener, tls_listener, metrics_listener, streams, shared })
     }
 
     /// Address of the plain HTTP listener.
@@ -364,6 +375,11 @@ impl Server {
     /// Address of the metrics listener, if `[metrics]` is configured.
     pub fn metrics_local_addr(&self) -> Option<std::io::Result<SocketAddr>> {
         self.metrics_listener.as_ref().map(TcpListener::local_addr)
+    }
+
+    /// Addresses of the `[[stream]]` listeners, in config order.
+    pub fn stream_local_addrs(&self) -> Vec<std::io::Result<SocketAddr>> {
+        self.streams.iter().map(StreamListener::local_addr).collect()
     }
 
     /// Address of the HTTPS listener, if TLS is configured.
@@ -401,6 +417,10 @@ impl Server {
             .keep_alive_interval(Some(Duration::from_secs(60)))
             .keep_alive_timeout(Duration::from_secs(20));
         let h2 = Arc::new(h2);
+
+        for stream in self.streams {
+            tasks.spawn(stream.serve(tasks.clone(), stop.clone()));
+        }
 
         tokio::pin!(shutdown);
         loop {

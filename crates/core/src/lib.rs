@@ -11,6 +11,7 @@ pub mod ratelimit;
 pub mod router;
 pub mod server;
 pub mod static_files;
+pub mod stream;
 pub mod upstream;
 
 pub use server::Server;

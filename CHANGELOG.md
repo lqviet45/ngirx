@@ -28,6 +28,8 @@ change the config format; such changes are called out below.
 - `[route.cache]`: bounded in-memory response cache for proxy routes,
   honoring `Cache-Control` and `Vary: Accept-Encoding`, `X-Cache-Status`
   header and `ngirx_cache_requests_total`.
+- `[[stream]]`: raw TCP and UDP forwarding with round robin upstreams,
+  failover on connect errors, idle timeouts and IP rules.
 
 ## [0.3.0]
 
