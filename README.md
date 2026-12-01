@@ -57,7 +57,8 @@ root = "/var/www/example.com"
   one-line HTTP to HTTPS redirect
 - **gzip / brotli** compression, streamed with bounded memory
 - **Rate limiting** per client IP and route, `429` with `Retry-After`
-- **Basic auth** per route with bcrypt htpasswd files
+- **Basic auth** per route with bcrypt htpasswd files, and IP
+  `allow` / `deny` rules
 - **Hot reload** on `SIGHUP` without dropping connections; a broken config
   is rejected and the running one stays
 - **Prometheus metrics** on a separate listener
@@ -121,7 +122,7 @@ Done:
 - [x] Hot reload, WebSocket, gzip / brotli *(0.2)*
 - [x] Load balancing and health checks, rate limiting *(0.3)*
 - [x] Prometheus metrics, automatic certificates via ACME HTTP-01 *(0.3)*
-- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth *(unreleased)*
+- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth, IP allow / deny *(unreleased)*
 
 Planned, roughly in priority order:
 

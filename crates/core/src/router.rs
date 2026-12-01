@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use ngirx_config::{Config, ConfigError, HealthCheckConfig, RewriteRule, RouteAction};
+use ngirx_config::{AccessRules, Config, ConfigError, HealthCheckConfig, RewriteRule, RouteAction};
 
 use crate::auth::BasicAuth;
 use crate::metrics::{Metrics, RouteMetrics};
@@ -71,6 +71,8 @@ pub struct Route {
     pub rewrites: Vec<RewriteRule>,
     /// Upstream pool, for proxy routes.
     pub pool: Option<Arc<UpstreamPool>>,
+    /// `allow` / `deny` rules, when `access` is set.
+    pub access: Option<AccessRules>,
     /// HTTP Basic authentication, when `[route.basic_auth]` is set.
     pub auth: Option<Arc<BasicAuth>>,
     /// Per-client rate limiter, when `[route.rate_limit]` is set.
@@ -128,6 +130,9 @@ impl Router {
                 RouteAction::Proxy(p) => Some(Arc::new(UpstreamPool::new(p))),
                 RouteAction::Static { .. } | RouteAction::Redirect { .. } => None,
             };
+            let access = AccessRules::parse(&rc.access)
+                .map_err(|message| rc.locate(ConfigError::Route { index, message }))?;
+            let access = (!access.is_empty()).then_some(access);
             let auth = match &rc.basic_auth {
                 Some(cfg) => Some(Arc::new(
                     BasicAuth::new(cfg)
@@ -145,6 +150,7 @@ impl Router {
                 strip_prefix: rc.strip_prefix,
                 action,
                 rewrites,
+                access,
                 auth,
                 pool,
                 limiter: rc.rate_limit.as_ref().map(|rl| Arc::new(RateLimiter::new(rl))),

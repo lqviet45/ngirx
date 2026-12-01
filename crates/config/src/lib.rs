@@ -26,6 +26,7 @@
 //! key = "/etc/ngirx/example.com/privkey.pem"
 //! ```
 
+pub mod access;
 pub mod rewrite;
 
 use std::net::SocketAddr;
@@ -35,6 +36,7 @@ use std::time::Duration;
 use http::Uri;
 use serde::Deserialize;
 
+pub use access::AccessRules;
 pub use rewrite::{RewriteConfig, RewriteRule, Template};
 
 /// Errors produced while loading or validating a config file.
@@ -543,6 +545,10 @@ pub struct RouteConfig {
     /// Per-client request rate limit for this route.
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,
+    /// IP rules like nginx's allow/deny: `["allow 10.0.0.0/8", "deny all"]`.
+    /// The first rule matching the client decides; no match means allowed.
+    #[serde(default)]
+    pub access: Vec<String>,
     /// HTTP Basic authentication for this route.
     #[serde(default)]
     pub basic_auth: Option<BasicAuthConfig>,
@@ -873,6 +879,7 @@ impl RouteConfig {
         if let Some(auth) = &self.basic_auth {
             auth.validate().map_err(err)?;
         }
+        AccessRules::parse(&self.access).map_err(err)?;
 
         if let Some(to) = &self.redirect {
             let others = self.proxy.is_some()
@@ -1600,6 +1607,7 @@ mod tests {
             ("redirect = \"$nope\"", "unknown variable"),
             ("root = \".\"\nredirect_code = 301", "needs `redirect`"),
             ("root = \".\"\n[[route.rewrite]]\nmatch = \"(\"\nto = \"/\"", "valid regex"),
+            ("root = \".\"\naccess = [\"allow nowhere\"]", "not an IP address"),
         ];
         for (route, want) in bad {
             let e = route_error(&format!("[[route]]\n{route}\n"));

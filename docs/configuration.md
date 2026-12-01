@@ -22,6 +22,7 @@ A complete, commented example is in
   - [WebSocket](#websocket)
   - [Rewrites and redirects](#rewrites-and-redirects)
   - [Basic authentication](#basic-authentication)
+  - [IP access rules](#ip-access-rules)
 - [`[compression]`](#compression)
 - [`[metrics]`](#metrics)
 - [`[tls]`](#tls)
@@ -129,6 +130,7 @@ Each `[[route]]` table is one route. A route either **proxies** (`proxy` or
 | `path` | all | `"/"` | Path prefix, matched on whole segments. |
 | `strip_prefix` | all | `false` | Remove `path` from the request path before forwarding or looking up the file. |
 | `rate_limit` | all | none | Per-client limit, see [Rate limiting](#rate-limiting). |
+| `access` | all | none | `allow` / `deny` rules by client IP, see [IP access rules](#ip-access-rules). |
 | `basic_auth` | all | none | Username / password, see [Basic authentication](#basic-authentication). |
 | `proxy` | proxy | | One upstream base URL, `http://host:port[/base/path]`. |
 | `upstreams` | proxy | | Several upstream base URLs, instead of `proxy`. |
@@ -396,6 +398,31 @@ htpasswd = "/etc/ngirx/admin.htpasswd"
 - As with nginx, the rewrite and redirect rules of the route run before
   the password check. The user name appears as `user` in the access log.
 - Basic auth sends the password with every request: use it over HTTPS.
+
+### IP access rules
+
+`access` allows or denies clients by IP address, like nginx's `allow` and
+`deny`:
+
+```toml
+[[route]]
+path = "/admin"
+proxy = "http://127.0.0.1:9000"
+access = ["deny 10.0.0.13", "allow 10.0.0.0/8", "allow 2001:db8::/32", "deny all"]
+```
+
+- Each rule is `allow <range>` or `deny <range>`, where the range is a
+  single address (`192.0.2.7`, `::1`), a CIDR range (`10.0.0.0/8`) or
+  `all`. A range with host bits set (`10.0.0.1/8`) is an error.
+- Rules are tried in order and the **first match decides**. A client that
+  no rule matches is allowed, so end with `deny all` for an allow list.
+- Refused clients get `403`, counted in `ngirx_access_denied_total`.
+- The address is the TCP peer. Behind a CDN or another proxy that is the
+  proxy's address (trusted `X-Forwarded-For` is on the roadmap).
+  IPv4-mapped IPv6 addresses (`::ffff:192.0.2.7`) match IPv4 rules.
+- Order of checks for a route: rate limit, rewrites and redirects, IP
+  rules, basic auth. As in nginx, a client must pass both IP rules and
+  basic auth when a route has both.
 
 ## `[compression]`
 

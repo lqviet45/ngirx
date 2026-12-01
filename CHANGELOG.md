@@ -23,6 +23,8 @@ change the config format; such changes are called out below.
   `ngirx hash-password` to create hashes. Password checks are capped at
   one per CPU (`503` beyond), and `Authorization` is not passed upstream
   unless `pass_credentials = true`. Access logs gain a `user` field.
+- Per-route IP rules: `access = ["allow 10.0.0.0/8", "deny all"]`, first
+  match wins like nginx, `403` and `ngirx_access_denied_total`.
 
 ## [0.3.0]
 

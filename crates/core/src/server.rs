@@ -729,6 +729,15 @@ async fn handle(
             }
             let rewritten = rewritten.unwrap_or_else(|| route.rewrite_path(&path).into_owned());
             // Like nginx, rewrites and redirects run before access checks.
+            let is_redirect = matches!(route.action, RouteAction::Redirect { .. });
+            if let (Some(access), false) = (&route.access, is_redirect) {
+                if !access.allows(remote.ip()) {
+                    if let Some(m) = &route.metrics {
+                        m.access_denied();
+                    }
+                    break 'route body::status_response(StatusCode::FORBIDDEN);
+                }
+            }
             if let (Some(auth), false) =
                 (&route.auth, matches!(route.action, RouteAction::Redirect { .. }))
             {

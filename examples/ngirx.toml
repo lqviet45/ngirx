@@ -141,3 +141,6 @@ index = "index.html"
 # [route.basic_auth]
 # realm = "Admin"
 # htpasswd = "/etc/ngirx/admin.htpasswd"
+
+# Only let some addresses in (first matching rule wins, like nginx).
+# access = ["allow 127.0.0.1", "allow 10.0.0.0/8", "deny all"]
