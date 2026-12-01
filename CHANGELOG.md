@@ -7,6 +7,31 @@ change the config format; such changes are called out below.
 
 ## [Unreleased]
 
+### Added
+
+- `https://` upstreams. Certificates are verified against the system trust
+  store, or `upstream_tls_ca`. `upstream_tls_verify = false` accepts any
+  certificate (self-signed backends on loopback, like nginx's
+  `proxy_ssl_verify off`); it must be set per route and is logged at
+  startup. WebSocket upgrades and health checks work over TLS too.
+- `request_headers` / `response_headers` per route, like `proxy_set_header`
+  and `add_header ... always`: set, overwrite (also `X-Forwarded-*`) or
+  remove (`""`) headers, with `$remote_addr`, `$host`, `$scheme`,
+  `$server_port`, `$request_uri`, ... Response headers are added to error
+  responses too.
+- `max_body_kb` per route, like `client_max_body_size`: `413` for larger
+  request bodies, also chunked ones.
+- `status = 404` routes, like `return 404;`.
+- `fallback = "/index.html"` for static routes, like
+  `try_files $uri /index.html` (single-page apps).
+- `$remote_addr` and `$server_port` in rewrite and redirect templates.
+
+### Changed
+
+- With `tls.redirect_http`, requests under `/.well-known/acme-challenge/`
+  that NgirX does not answer itself are routed normally instead of being
+  redirected, so certbot's webroot mode keeps working behind NgirX.
+
 ## [0.4.0] - 2026-12-01
 
 First published release. It contains everything listed under 0.3.0,

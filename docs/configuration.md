@@ -25,6 +25,9 @@ A complete, commented example is in
   - [Basic authentication](#basic-authentication)
   - [IP access rules](#ip-access-rules)
   - [Response cache](#response-cache)
+  - [Header rules](#header-rules)
+  - [Request body limit](#request-body-limit)
+  - [Status routes](#status-routes)
 - [`[[stream]]`: TCP and UDP](#stream-tcp-and-udp)
 - [`[compression]`](#compression)
 - [`[metrics]`](#metrics)
@@ -127,7 +130,8 @@ To keep access logs out of the main log, filter by target, for example
 ## `[[route]]`
 
 Each `[[route]]` table is one route. A route either **proxies** (`proxy` or
-`upstreams`), **serves files** (`root`) or **redirects** (`redirect`).
+`upstreams`), **serves files** (`root`), **redirects** (`redirect`) or
+answers with a fixed **status** (`status`).
 
 | Key | Applies to | Default | Description |
 |---|---|---|---|
@@ -137,6 +141,8 @@ Each `[[route]]` table is one route. A route either **proxies** (`proxy` or
 | `rate_limit` | all | none | Per-client limit, see [Rate limiting](#rate-limiting). |
 | `access` | all | none | `allow` / `deny` rules by client IP, see [IP access rules](#ip-access-rules). |
 | `basic_auth` | all | none | Username / password, see [Basic authentication](#basic-authentication). |
+| `response_headers` | all | none | Headers set on every response, see [Header rules](#header-rules). |
+| `max_body_kb` | all | no limit | Largest request body, see [Request body limit](#request-body-limit). |
 | `proxy` | proxy | | One upstream base URL, `http://host:port[/base/path]`. |
 | `upstreams` | proxy | | Several upstream base URLs, instead of `proxy`. |
 | `balance` | proxy | `"round_robin"` | `round_robin`, `least_conn` or `ip_hash`. |
@@ -145,13 +151,18 @@ Each `[[route]]` table is one route. A route either **proxies** (`proxy` or
 | `cache` | proxy | none | In-memory response cache, see [Response cache](#response-cache). |
 | `health_check` | proxy | none | Active health checks, see [Load balancing](#load-balancing). |
 | `upstream_http2` | proxy | `false` | Talk to the upstreams over cleartext HTTP/2 (h2c). Needed for gRPC. |
+| `upstream_tls_verify` | proxy | `true` | Check the certificate of `https://` upstreams. See [HTTPS upstreams](#https-upstreams). |
+| `upstream_tls_ca` | proxy | system store | PEM file with the CAs trusted for `https://` upstreams. |
+| `request_headers` | proxy | none | Headers set on the request to the upstream, see [Header rules](#header-rules). |
 | `preserve_host` | proxy | `false` | Send the client's `Host` header instead of the upstream's. |
 | `timeout_secs` | proxy | `60` | Time to wait for the upstream's response head. |
 | `rewrite` | all | none | Regex rewrite / redirect rules, see [Rewrites and redirects](#rewrites-and-redirects). |
 | `redirect` | redirect | | Answer every request with a redirect to this URL. |
 | `redirect_code` | redirect | `301` | `301`, `302`, `303`, `307` or `308`. |
+| `status` | status | | Answer every request with this status, see [Status routes](#status-routes). |
 | `root` | static | | Directory to serve. |
 | `index` | static | `"index.html"` | File served for a directory. |
+| `fallback` | static | none | File (path under `root`) served when the requested file does not exist, e.g. `"/index.html"` for a single-page app. |
 
 ### Route matching
 
@@ -176,17 +187,51 @@ strip_prefix = true      # /api/users -> http://127.0.0.1:3000/v1/users
 timeout_secs = 30
 ```
 
-- The upstream URL must be `http://`. A path in it (`/v1`) is put in front
+- The upstream URL is `http://` or `https://` (see
+  [HTTPS upstreams](#https-upstreams)). A path in it (`/v1`) is put in front
   of the forwarded path. Host names are resolved with the system resolver,
   so Docker service names work.
 - NgirX adds `X-Forwarded-For` (appending to an existing one),
-  `X-Forwarded-Proto` and `X-Forwarded-Host`, and removes hop-by-hop
-  headers (`Connection`, `Keep-Alive`, `TE`, `Transfer-Encoding`,
-  `Upgrade`, and any header named in `Connection`).
+  `X-Forwarded-Proto` and `X-Forwarded-Host` (kept when the client sent
+  one), and removes hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`,
+  `Transfer-Encoding`, `Upgrade`, and any header named in `Connection`).
+  When the upstream trusts these headers (rate limits by client IP, or
+  links built from `X-Forwarded-Host` as Keycloak does), overwrite them
+  with [`request_headers`](#header-rules) so clients cannot forge them.
 - Upstream connections are pooled and reused.
 - Upstreams are reached over HTTP/1.1, also for clients on HTTP/2.
 - A connection failure gives `502 Bad Gateway`; no response head within
   `timeout_secs` gives `504 Gateway Timeout`.
+- Responses are streamed, not buffered. Upstream response headers up to
+  about 400 KB in total (100 headers) are accepted, so large `Set-Cookie`
+  headers need no tuning.
+
+#### HTTPS upstreams
+
+```toml
+[[route]]
+host = "api.example.com"
+proxy = "https://10.0.0.5:8443"
+# upstream_tls_ca = "/etc/ngirx/internal-ca.pem"   # instead of the system CAs
+
+[[route]]
+host = "wso2.example.com"
+proxy = "https://127.0.0.1:9443"   # self-signed certificate on loopback
+upstream_tls_verify = false
+```
+
+- The certificate must be valid for the host in the URL (a name, or an IP
+  address in the certificate's IP SANs) and chain to a CA from the system
+  trust store (`/etc/ssl/certs`), or from `upstream_tls_ca` when set.
+- `upstream_tls_verify = false` accepts any certificate. The traffic is
+  still encrypted, but anyone who can intercept it can pose as the
+  upstream. Use it only for backends on loopback or a trusted private
+  network that have nothing but a self-signed certificate (nginx does not
+  verify by default; NgirX does, so this is an explicit choice per route).
+  NgirX logs a warning for every such route at startup and reload.
+- TLS 1.2 and 1.3; no SNI is sent for IP addresses. Upstreams are reached
+  over HTTP/1.1. WebSocket upgrades and health checks use TLS as well.
+- `upstream_http2` (gRPC) needs `http://` upstreams for now.
 
 ### Load balancing
 
@@ -289,6 +334,10 @@ index = "index.html"
 - Paths with `..`, encoded separators or NUL bytes are refused, and
   symbolic links that point outside `root` are not followed.
 - Files are streamed; small files are read in one go.
+- `fallback = "/index.html"` serves that file (with status `200`) for any
+  path that does not exist, like nginx's `try_files $uri /index.html`, so a
+  single-page app can handle its own URLs. Existing files and directories
+  are served as usual; a missing fallback file gives `404`.
 
 ### WebSocket
 
@@ -328,8 +377,8 @@ timeout_secs = 3600       # time to the response head; streams may run longer
 - Clients reach NgirX over HTTPS (HTTP/2 via ALPN, the usual case) or, with
   `server.h2c = true`, over cleartext HTTP/2 on the plain listener.
 - Upstreams are reached over cleartext HTTP/2 with prior knowledge; one
-  connection per upstream carries many calls. TLS to upstreams is not
-  supported yet.
+  connection per upstream carries many calls. HTTP/2 over TLS to
+  upstreams is not supported yet.
 - `te: trailers` is passed on and response trailers (`grpc-status`,
   `grpc-message`) come back unchanged; unary and streaming calls work.
 - `timeout_secs` limits the wait for the response headers only.
@@ -514,6 +563,82 @@ Behavior:
   else. With `cache_with_cookies = true`, make sure the app sends
   `Cache-Control: private` (or `Set-Cookie`) on personalized responses.
 
+### Header rules
+
+`request_headers` sets headers on the request sent to the upstream (like
+nginx's `proxy_set_header`); `response_headers` sets headers on every
+response of the route (like `add_header ... always`):
+
+```toml
+[[route]]
+host = "auth.example.com"
+proxy = "http://127.0.0.1:8080"
+preserve_host = true
+
+[route.request_headers]
+"X-Forwarded-For" = "$remote_addr"     # overwrite, never append
+"X-Forwarded-Host" = "$host"
+"X-Forwarded-Port" = "$server_port"
+"X-Real-IP" = "$remote_addr"
+"X-Debug" = ""                         # remove what the client sent
+
+[route.response_headers]
+"Strict-Transport-Security" = "max-age=31536000"
+"X-Content-Type-Options" = "nosniff"
+"X-Powered-By" = ""                    # hide the upstream's
+```
+
+- A rule sets (replaces) the header. An empty value removes it.
+- Request rules run after NgirX's own `X-Forwarded-*` headers, so they can
+  overwrite them. `Host` is set with `preserve_host` instead.
+- Response rules apply to every response of the route, also redirects,
+  `401` / `403` / `413` / `429` and `502` / `504` answers from NgirX, and
+  cache hits. They run before compression.
+- Values may use `$remote_addr` (client IP), `$host` (request host without
+  the port), `$scheme`, `$server_port` (port of the listener that took the
+  request), `$request_uri`, `$uri` and `$query`. `$$` is a literal `$`. A
+  value that is not a valid header after expansion is skipped.
+- Headers that belong to the connection or the body framing
+  (`Connection`, `Transfer-Encoding`, `Content-Length`, `Upgrade`, `TE`,
+  ...) and `Content-Encoding` on responses cannot be set.
+- Rules are per route. For headers on a whole site (nginx `server`
+  level), repeat them on each of the site's routes.
+
+### Request body limit
+
+`max_body_kb` caps the request body, like nginx's `client_max_body_size`:
+
+```toml
+[[route]]
+path = "/api"
+proxy = "http://127.0.0.1:3000"
+max_body_kb = 6144    # 6 MB
+```
+
+- A request whose `Content-Length` is larger gets `413 Payload Too Large`
+  before anything reaches the upstream.
+- A body without `Content-Length` (chunked) is cut off as soon as it goes
+  over the limit, the upstream request is aborted and the client gets
+  `413`. This does not count as an upstream failure.
+- Without `max_body_kb` there is no limit (unlike nginx, whose default is
+  1 MB). Bodies are streamed, so a large upload does not use memory.
+
+### Status routes
+
+`status` answers every request of the route with that status and a short
+text body, like nginx's `return 404;`:
+
+```toml
+# Keep the admin console off the internet.
+[[route]]
+host = "auth.example.com"
+path = "/admin"
+status = 404
+```
+
+Any status from 200 to 599 except 3xx (use `redirect` for those). The
+answer comes after rewrite rules and before IP rules and basic auth.
+
 ## `[compression]`
 
 ```toml
@@ -636,7 +761,7 @@ key = "/etc/ngirx/apps/privkey.pem"
 | `http2` | `true` | Offer HTTP/2 via ALPN. |
 | `http2_max_concurrent_streams` | `100` | Parallel requests per HTTP/2 connection. Lower means less memory per client. |
 | `handshake_timeout_secs` | `10` | Close connections that do not finish the TLS handshake in time. |
-| `redirect_http` | `false` | Answer every plain HTTP request with `301` to the same URL on HTTPS (ACME challenges are still answered). |
+| `redirect_http` | `false` | Answer every plain HTTP request with `301` to the same URL on HTTPS. Requests under `/.well-known/acme-challenge/` are not redirected: NgirX answers its own ACME challenges, and others go to the routes as usual (e.g. a `root` route for certbot's webroot). |
 | `redirect_port` | port of `listen` | HTTPS port used in `redirect_http` URLs, for port mapping (Docker `-p 443:8443`). |
 
 | `[[tls.cert]]` key | Default | Description |

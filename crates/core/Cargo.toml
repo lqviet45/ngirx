@@ -22,10 +22,14 @@ http.workspace = true
 http-body-util.workspace = true
 httpdate.workspace = true
 hyper.workspace = true
+hyper-rustls.workspace = true
 hyper-util.workspace = true
 mime_guess.workspace = true
 percent-encoding.workspace = true
 ring.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
@@ -33,7 +37,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
-rustls.workspace = true
-rustls-pki-types.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

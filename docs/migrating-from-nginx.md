@@ -12,6 +12,14 @@ everything has an equivalent; see [What is missing](#what-is-missing).
 | `server { listen 443 ssl; ... }` | `[tls] listen` plus `[[tls.cert]]`; the same routes serve both listeners |
 | `location /prefix { ... }` | `[[route]] path = "/prefix"` (longest prefix wins, matched on whole segments) |
 | `proxy_pass http://app;` | `proxy = "http://app"` |
+| `proxy_pass https://127.0.0.1:9443; proxy_ssl_verify off;` | `proxy = "https://127.0.0.1:9443"`, `upstream_tls_verify = false` |
+| `location ~ ^/(a\|b)(/\|$) { ... }` | one `[[route]]` per prefix: `path = "/a"`, `path = "/b"` |
+| `proxy_set_header X-Real-IP $remote_addr;` | `request_headers = { "X-Real-IP" = "$remote_addr" }` |
+| `proxy_set_header X-Forwarded-For $remote_addr;` (overwrite) | `request_headers = { "X-Forwarded-For" = "$remote_addr" }` |
+| `add_header X-Frame-Options DENY always;` | `response_headers = { "X-Frame-Options" = "DENY" }` |
+| `client_max_body_size 6m;` | `max_body_kb = 6144` |
+| `try_files $uri /index.html;` | `fallback = "/index.html"` on a `root` route |
+| `return 404;` | `status = 404` |
 | `upstream app { server a; server b; }` | `upstreams = ["http://a", "http://b"]` |
 | `root /var/www;` / `index index.html;` | `root = "/var/www"` / `index = "index.html"` |
 | `include sites-enabled/*;` | `include = ["sites/*.toml"]` (routes only, see [include](configuration.md#splitting-the-config-include)) |
@@ -135,8 +143,9 @@ host = "example.com"
 root = "/var/www/example.com"
 ```
 
-`try_files $uri /index.html` (single-page app fallback) is not supported
-yet.
+For a single-page app (`try_files $uri /index.html`), add
+`fallback = "/index.html"` to the route: paths that are not files get
+`index.html`.
 
 ### HTTPS with certbot
 
@@ -208,9 +217,9 @@ Refused requests get `429` (nginx defaults to `503`) with `Retry-After`.
 
 Not supported yet (some are on the [roadmap](../README.md#roadmap)):
 
-- HTTPS to upstreams (`proxy_pass https://`, `grpcs://`)
-- Regex locations (`location ~ ...`; use prefix routes plus `[[route.rewrite]]`), `return` with a body or non-redirect status
-- `try_files`, custom error pages, range requests, `ETag` for static files
-- Header manipulation (`add_header`, `proxy_set_header` other than `Host`)
-- Request body size limits; on-disk caching, cache purging and `proxy_cache_use_stale`
+- HTTP/2 over TLS to upstreams (`grpcs://`)
+- Regex locations (`location ~ ...`; use prefix routes plus `[[route.rewrite]]`), `return` with a body
+- `try_files` beyond a single fallback file, custom error pages, range requests, `ETag` for static files
+- Headers from other request headers (`$http_*` variables), `proxy_buffer_*` tuning (not needed: responses are streamed, and upstream response headers up to about 400 KB are accepted)
+- On-disk caching, cache purging and `proxy_cache_use_stale`
 - TLS termination and PROXY protocol for `stream`, FastCGI / PHP

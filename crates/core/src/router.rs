@@ -12,13 +12,16 @@
 
 use std::sync::Arc;
 
-use ngirx_config::{AccessRules, Config, ConfigError, HealthCheckConfig, RewriteRule, RouteAction};
+use ngirx_config::{
+    AccessRules, Config, ConfigError, HeaderRule, HealthCheckConfig, RewriteRule, RouteAction,
+};
 
 use crate::auth::BasicAuth;
 use crate::cache::Cache;
 use crate::metrics::{Metrics, RouteMetrics};
 use crate::ratelimit::RateLimiter;
 use crate::upstream::UpstreamPool;
+use crate::upstream_tls::TlsUpstream;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HostPattern {
@@ -82,6 +85,14 @@ pub struct Route {
     pub limiter: Option<Arc<RateLimiter>>,
     /// Metrics for this route, once attached with [`Router::attach_metrics`].
     pub metrics: Option<Arc<RouteMetrics>>,
+    /// Client for `https://` upstreams.
+    pub tls: Option<TlsUpstream>,
+    /// `request_headers`, applied to proxied requests.
+    pub request_headers: Vec<HeaderRule>,
+    /// `response_headers`, applied to every response of the route.
+    pub response_headers: Vec<HeaderRule>,
+    /// `max_body_kb` in bytes.
+    pub max_body: Option<u64>,
 }
 
 impl Route {
@@ -125,13 +136,40 @@ pub struct Router {
 impl Router {
     pub fn new(config: &Config) -> Result<Self, ConfigError> {
         let mut groups: Vec<(HostPattern, Vec<Route>)> = Vec::new();
+        // One TLS client (trust store and connection pool) per distinct
+        // upstream TLS setting, shared by the routes that use it.
+        let mut tls_clients: std::collections::HashMap<ngirx_config::UpstreamTls, TlsUpstream> =
+            std::collections::HashMap::new();
         for (index, rc) in config.routes.iter().enumerate() {
             let action = rc.action(index).map_err(|e| rc.locate(e))?;
             let host = HostPattern::parse(rc.host.as_deref());
             let prefix = rc.path.trim_end_matches('/').to_owned();
-            let pool = match &action {
-                RouteAction::Proxy(p) => Some(Arc::new(UpstreamPool::new(p))),
-                RouteAction::Static { .. } | RouteAction::Redirect { .. } => None,
+            let route_err = |message: String| rc.locate(ConfigError::Route { index, message });
+            let (pool, tls) = match &action {
+                RouteAction::Proxy(p) => {
+                    let tls = match &p.tls {
+                        Some(cfg) => {
+                            if !cfg.verify {
+                                tracing::warn!(
+                                    host = ?rc.host, path = %rc.path,
+                                    "upstream_tls_verify = false: upstream certificates are not checked"
+                                );
+                            }
+                            if let Some(shared) = tls_clients.get(cfg) {
+                                Some(shared.clone())
+                            } else {
+                                let client = TlsUpstream::new(cfg).map_err(route_err)?;
+                                tls_clients.insert(cfg.clone(), client.clone());
+                                Some(client)
+                            }
+                        }
+                        None => None,
+                    };
+                    (Some(Arc::new(UpstreamPool::new(p))), tls)
+                }
+                RouteAction::Static { .. }
+                | RouteAction::Redirect { .. }
+                | RouteAction::Status(_) => (None, None),
             };
             let access = AccessRules::parse(&rc.access)
                 .map_err(|message| rc.locate(ConfigError::Route { index, message }))?;
@@ -159,6 +197,10 @@ impl Router {
                 pool,
                 limiter: rc.rate_limit.as_ref().map(|rl| Arc::new(RateLimiter::new(rl))),
                 metrics: None,
+                tls,
+                request_headers: rc.request_header_rules().map_err(route_err)?,
+                response_headers: rc.response_header_rules().map_err(route_err)?,
+                max_body: rc.max_body_bytes(),
             };
             match groups.iter_mut().find(|(h, _)| *h == host) {
                 Some((_, routes)) => {
@@ -196,10 +238,15 @@ impl Router {
     }
 
     /// Every upstream pool together with its route's health check settings.
-    pub fn pools(&self) -> impl Iterator<Item = (&Arc<UpstreamPool>, Option<&HealthCheckConfig>)> {
+    /// The route's TLS client comes along, for health checks of `https://`
+    /// upstreams.
+    pub fn pools(
+        &self,
+    ) -> impl Iterator<Item = (&Arc<UpstreamPool>, Option<&HealthCheckConfig>, Option<&TlsUpstream>)>
+    {
         self.groups.iter().flat_map(|(_, routes)| routes.iter()).filter_map(|r| {
             let RouteAction::Proxy(p) = &r.action else { return None };
-            r.pool.as_ref().map(|pool| (pool, p.health_check.as_ref()))
+            r.pool.as_ref().map(|pool| (pool, p.health_check.as_ref(), r.tls.as_ref()))
         })
     }
 
@@ -209,6 +256,89 @@ impl Router {
         let (_, routes) = self.groups.iter().find(|(pattern, _)| pattern.matches(host))?;
         routes.iter().find(|r| r.path_matches(path))
     }
+}
+
+/// Normalizes a request path before routing, the way nginx does before
+/// matching `location`s, so that `/x/../admin`, `//admin` or `/%61dmin`
+/// cannot slip past the `/admin` route's rules to an upstream that
+/// normalizes paths itself:
+///
+/// - `%XX` escapes of unreserved characters (`A-Z a-z 0-9 - . _ ~`) are
+///   decoded; other escapes are kept, with upper-case hex digits;
+/// - runs of `/` are merged; `.` segments are dropped and `..` removes the
+///   previous segment;
+/// - a trailing `/` (or a final `.` / `..`) is kept as a trailing `/`.
+///
+/// Returns `None` (answer `400`) for paths that climb above `/`, that do not
+/// start with `/`, or that contain an encoded `/` or `\` (`%2F`, `%5C`), a
+/// raw `\`, NUL or a malformed escape, or a segment that is empty, `.` or
+/// `..` before a `;` (`/..;/admin`, `/;x/admin`): upstreams disagree on
+/// what those mean.
+pub fn normalize_path(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix('/')?;
+    let mut segments: Vec<String> = Vec::new();
+    let mut parts = rest.split('/').peekable();
+    let mut trailing = false;
+    while let Some(part) = parts.next() {
+        let last = parts.peek().is_none();
+        let seg = decode_unreserved(part)?;
+        // `;params` are ignored by Java servers: `..;` is `..` and `;x` is an
+        // empty segment there. Refuse those instead of guessing.
+        if let Some((name, _)) = seg.split_once(';') {
+            if matches!(name, "" | "." | "..") {
+                return None;
+            }
+        }
+        match seg.as_str() {
+            "" | "." => trailing = last,
+            ".." => {
+                segments.pop()?;
+                trailing = last;
+            }
+            _ => {
+                segments.push(seg);
+                trailing = false;
+            }
+        }
+    }
+    let mut out = String::with_capacity(raw.len());
+    for seg in &segments {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if out.is_empty() || trailing {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// Decodes unreserved `%XX` escapes in one path segment and checks the rest.
+fn decode_unreserved(seg: &str) -> Option<String> {
+    let mut out = String::with_capacity(seg.len());
+    let mut rest = seg;
+    while let Some(pos) = rest.find(['%', '\\', '\0']) {
+        out.push_str(&rest[..pos]);
+        if !rest[pos..].starts_with('%') {
+            return None;
+        }
+        let hex = rest.get(pos + 1..pos + 3)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value = u8::from_str_radix(hex, 16).ok()?;
+        if matches!(value, 0 | b'/' | b'\\') {
+            return None;
+        }
+        if value.is_ascii_alphanumeric() || matches!(value, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(value));
+        } else {
+            out.push('%');
+            out.push_str(&hex.to_ascii_uppercase());
+        }
+        rest = &rest[pos + 3..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Lowercases a `Host` value and strips the port (IPv6 aware).
@@ -319,6 +449,39 @@ mod tests {
         )
         .unwrap();
         assert!(Router::new(&cfg).unwrap_err().to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn normalizes_paths() {
+        let n = |p: &str| normalize_path(p);
+        assert_eq!(n("/").as_deref(), Some("/"));
+        assert_eq!(n("/a/b").as_deref(), Some("/a/b"));
+        assert_eq!(n("/a/b/").as_deref(), Some("/a/b/"));
+        assert_eq!(n("//admin/x").as_deref(), Some("/admin/x"));
+        assert_eq!(n("/x/../admin/x").as_deref(), Some("/admin/x"));
+        assert_eq!(n("/x/%2e%2E/admin").as_deref(), Some("/admin"));
+        assert_eq!(n("/%61dmin/x").as_deref(), Some("/admin/x"));
+        assert_eq!(n("/./a/./b/.").as_deref(), Some("/a/b/"));
+        assert_eq!(n("/a/..").as_deref(), Some("/"));
+        assert_eq!(n("/.well-known/acme-challenge/../../admin/x").as_deref(), Some("/admin/x"));
+        assert_eq!(n("/a%20b/%e2%82%ac").as_deref(), Some("/a%20b/%E2%82%AC"));
+        for bad in [
+            "/..",
+            "/a/../..",
+            "/%2e%2e/x",
+            "/a%2fb",
+            "/a%2F..",
+            "/a%5cb",
+            "/a\\b",
+            "/a%00",
+            "/a%zz",
+            "/a%2",
+            "/a%+1",
+            "admin",
+            "",
+        ] {
+            assert_eq!(n(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
