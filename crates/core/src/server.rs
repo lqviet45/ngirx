@@ -16,6 +16,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use ngirx_config::rewrite::{RequestVars, Rewritten};
 use ngirx_config::{CompressionConfig, Config, ConfigError, RouteAction, TlsConfig};
 use ngirx_tls::acme::{self, Challenges};
 use ngirx_tls::TlsError;
@@ -37,6 +38,8 @@ use crate::SERVER_HEADER;
 /// request, and keep-alive connections pick up new routes immediately.
 struct State {
     router: Router,
+    /// `tls.redirect_http`: send plain HTTP requests to HTTPS.
+    redirect_http: bool,
     access_log: bool,
     compression: CompressionConfig,
     /// Stops this state's health check tasks when it is replaced or dropped.
@@ -56,6 +59,7 @@ impl State {
         }
         Ok(Self {
             router,
+            redirect_http: config.tls.as_ref().is_some_and(|t| t.redirect_http),
             access_log: config.log.access_log,
             compression: config.compression.clone(),
             health_checks,
@@ -122,6 +126,8 @@ struct Shared {
     tls: ArcSwapOption<TlsState>,
     proxy: Proxy,
     fixed: Fixed,
+    /// Port the HTTPS listener is bound to, for `tls.redirect_http`.
+    https_port: Option<u16>,
     metrics: Arc<Metrics>,
     /// Every connection task; its length is the open connection count.
     tasks: TaskTracker,
@@ -334,6 +340,7 @@ impl Server {
             state: ArcSwap::from_pointee(state),
             tls: ArcSwapOption::new(tls),
             proxy: Proxy::new(),
+            https_port: tls_listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port()),
             fixed,
             metrics,
             tasks: TaskTracker::new(),
@@ -581,9 +588,40 @@ fn is_upstream_failure<T>(result: &Result<T, ProxyError>) -> bool {
     )
 }
 
+/// A redirect response with an empty body.
+fn redirect_response(location: &str, code: u16) -> Response<Body> {
+    let Ok(value) = HeaderValue::from_str(location) else {
+        tracing::warn!(location, "redirect target is not a valid header value");
+        return body::status_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::FOUND);
+    let mut res = body::status_response(status);
+    res.headers_mut().insert(header::LOCATION, value);
+    res
+}
+
+/// `https://host[:port]/path?query` for `tls.redirect_http`.
+fn https_url(host: &str, port: Option<u16>, path_and_query: &str) -> String {
+    match port {
+        Some(443) | None => format!("https://{host}{path_and_query}"),
+        Some(p) => format!("https://{host}:{p}{path_and_query}"),
+    }
+}
+
+/// Replaces the path and query of `uri`, keeping scheme and authority.
+fn with_path(uri: &http::Uri, path: &str, query: Option<&str>) -> Option<http::Uri> {
+    let pq = match query {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_owned(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(pq.parse().ok()?);
+    http::Uri::from_parts(parts).ok()
+}
+
 async fn handle(
     shared: Arc<Shared>,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     remote: SocketAddr,
     scheme: Scheme,
 ) -> Result<Response<Body>, Infallible> {
@@ -621,6 +659,19 @@ async fn handle(
     let mut route_label = String::from("-");
     let mut upstream_label = String::from("-");
 
+    if scheme == Scheme::Http && state.redirect_http && !host.is_empty() {
+        let pq = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
+        let mut res = redirect_response(&https_url(&host, shared.https_port, pq), 301);
+        res.headers_mut().insert(header::SERVER, HeaderValue::from_static(SERVER_HEADER));
+        shared.metrics.unmatched().observe(res.status().as_u16(), start.elapsed());
+        if state.access_log {
+            tracing::info!(target: "ngirx::access", remote = %remote, method = %method, proto = ?version,
+                scheme = scheme.as_str(), host = %host, path = %path, status = 301u16,
+                route = "redirect_http", user_agent = %user_agent);
+        }
+        return Ok(res);
+    }
+
     let found = state.router.find(&host, &path);
     // Rate limiting runs before any work for the route (exactly once).
     let refused = found.and_then(|r| r.limiter.as_ref()).and_then(|l| l.check(remote.ip()).err());
@@ -637,10 +688,42 @@ async fn handle(
             res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs.max(1)));
             res
         }
-        Some(route) => {
+        Some(route) => 'route: {
             route_label = route.label();
-            let rewritten = route.rewrite_path(&path).into_owned();
+            let query = req.uri().query().map(str::to_owned);
+            let vars = RequestVars {
+                scheme: scheme.as_str(),
+                host: &host,
+                path: &path,
+                query: query.as_deref(),
+            };
+            let mut rewritten = None;
+            if let Some(out) = route.rewrites.iter().find_map(|rule| rule.apply(&vars)) {
+                match out {
+                    Rewritten::Redirect { location, code } => {
+                        break 'route redirect_response(&location, code);
+                    }
+                    Rewritten::Internal { path: new_path, query } => {
+                        match with_path(req.uri(), &new_path, query.as_deref()) {
+                            Some(uri) => *req.uri_mut() = uri,
+                            None => {
+                                tracing::warn!(path = %new_path, "rewrite produced an invalid URI");
+                                break 'route body::status_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                );
+                            }
+                        }
+                        // A rewritten path is used as is; `strip_prefix` does
+                        // not apply to it.
+                        rewritten = Some(new_path);
+                    }
+                }
+            }
+            let rewritten = rewritten.unwrap_or_else(|| route.rewrite_path(&path).into_owned());
             match &route.action {
+                RouteAction::Redirect { to, code } => {
+                    redirect_response(&to.expand(&vars, &[]), *code)
+                }
                 RouteAction::Proxy(proxy) => {
                     let pool = route.pool.as_ref().expect("proxy routes always have a pool");
                     let peer = Peer { addr: remote, scheme };

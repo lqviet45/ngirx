@@ -53,6 +53,8 @@ root = "/var/www/example.com"
 - **Static files** with index files, MIME types, conditional requests and
   path traversal protection
 - **WebSocket** proxying, nothing to configure
+- **Rewrites and redirects** with regex rules, redirect routes and a
+  one-line HTTP to HTTPS redirect
 - **gzip / brotli** compression, streamed with bounded memory
 - **Rate limiting** per client IP and route, `429` with `Retry-After`
 - **Hot reload** on `SIGHUP` without dropping connections; a broken config
@@ -118,10 +120,10 @@ Done:
 - [x] Hot reload, WebSocket, gzip / brotli *(0.2)*
 - [x] Load balancing and health checks, rate limiting *(0.3)*
 - [x] Prometheus metrics, automatic certificates via ACME HTTP-01 *(0.3)*
+- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect *(unreleased)*
 
 Planned, roughly in priority order:
 
-- [ ] HTTP to HTTPS redirect
 - [ ] HTTPS and HTTP/2 to upstreams
 - [ ] Trusted `X-Forwarded-For` from known proxies (for rate limits behind a CDN)
 - [ ] SPA fallback (`try_files`), range requests and `ETag` for static files

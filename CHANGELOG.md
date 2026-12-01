@@ -12,6 +12,12 @@ change the config format; such changes are called out below.
 - `include = ["sites/*.toml"]` pulls `[[route]]` tables from other files
   (paths relative to the including file, `*` / `?` in the file name,
   nested includes). Errors name the included file. Reload re-reads them.
+- Regex rewrite rules per route (`[[route.rewrite]]`): internal rewrites or
+  redirects, with capture groups and `$host`, `$request_uri`, ... variables.
+- Redirect routes: `redirect = "https://example.com$request_uri"` with
+  `redirect_code`.
+- `[tls] redirect_http = true` sends all plain HTTP requests to HTTPS
+  (ACME challenges excepted).
 
 ## [0.3.0]
 

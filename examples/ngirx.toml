@@ -46,6 +46,8 @@ brotli_quality = 4
 # # Max parallel requests per HTTP/2 connection; lower = less memory per client.
 # http2_max_concurrent_streams = 100
 # handshake_timeout_secs = 10
+# # 301 every plain HTTP request to HTTPS (ACME challenges still work).
+# redirect_http = true
 #
 # # One table per certificate. The one matching the client's SNI name is used:
 # # exact name, then "*.parent" wildcard, then the `default = true` cert
@@ -121,3 +123,15 @@ proxy = "http://127.0.0.1:5000"
 path = "/"
 root = "examples/www"
 index = "index.html"
+
+# Send an old domain to the new one, keeping path and query.
+# [[route]]
+# host = "old.example.com"
+# redirect = "https://example.com$request_uri"
+# redirect_code = 301
+#
+# Regex rewrites: tried in order, first match wins. Add `redirect = 301` (or
+# use an absolute URL in `to`) to redirect instead of rewriting.
+# [[route.rewrite]]
+# match = "^/api/v1/(.*)$"
+# to = "/v2/$1"

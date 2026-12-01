@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use ngirx_config::{Config, ConfigError, HealthCheckConfig, RouteAction};
+use ngirx_config::{Config, ConfigError, HealthCheckConfig, RewriteRule, RouteAction};
 
 use crate::metrics::{Metrics, RouteMetrics};
 use crate::ratelimit::RateLimiter;
@@ -66,6 +66,8 @@ pub struct Route {
     prefix: String,
     pub strip_prefix: bool,
     pub action: RouteAction,
+    /// `[[route.rewrite]]` rules, tried in order.
+    pub rewrites: Vec<RewriteRule>,
     /// Upstream pool, for proxy routes.
     pub pool: Option<Arc<UpstreamPool>>,
     /// Per-client rate limiter, when `[route.rate_limit]` is set.
@@ -121,14 +123,18 @@ impl Router {
             let prefix = rc.path.trim_end_matches('/').to_owned();
             let pool = match &action {
                 RouteAction::Proxy(p) => Some(Arc::new(UpstreamPool::new(p))),
-                RouteAction::Static { .. } => None,
+                RouteAction::Static { .. } | RouteAction::Redirect { .. } => None,
             };
+            let rewrites = rc
+                .rewrite_rules()
+                .map_err(|message| rc.locate(ConfigError::Route { index, message }))?;
             let route = Route {
                 index,
                 host: host.clone(),
                 prefix,
                 strip_prefix: rc.strip_prefix,
                 action,
+                rewrites,
                 pool,
                 limiter: rc.rate_limit.as_ref().map(|rl| Arc::new(RateLimiter::new(rl))),
                 metrics: None,

@@ -20,6 +20,7 @@ A complete, commented example is in
   - [Rate limiting](#rate-limiting)
   - [Static routes](#static-routes)
   - [WebSocket](#websocket)
+  - [Rewrites and redirects](#rewrites-and-redirects)
 - [`[compression]`](#compression)
 - [`[metrics]`](#metrics)
 - [`[tls]`](#tls)
@@ -119,7 +120,7 @@ To keep access logs out of the main log, filter by target, for example
 ## `[[route]]`
 
 Each `[[route]]` table is one route. A route either **proxies** (`proxy` or
-`upstreams`) or **serves files** (`root`), never both.
+`upstreams`), **serves files** (`root`) or **redirects** (`redirect`).
 
 | Key | Applies to | Default | Description |
 |---|---|---|---|
@@ -135,6 +136,9 @@ Each `[[route]]` table is one route. A route either **proxies** (`proxy` or
 | `health_check` | proxy | none | Active health checks, see [Load balancing](#load-balancing). |
 | `preserve_host` | proxy | `false` | Send the client's `Host` header instead of the upstream's. |
 | `timeout_secs` | proxy | `60` | Time to wait for the upstream's response head. |
+| `rewrite` | all | none | Regex rewrite / redirect rules, see [Rewrites and redirects](#rewrites-and-redirects). |
+| `redirect` | redirect | | Answer every request with a redirect to this URL. |
+| `redirect_code` | redirect | `301` | `301`, `302`, `303`, `307` or `308`. |
 | `root` | static | | Directory to serve. |
 | `index` | static | `"index.html"` | File served for a directory. |
 
@@ -292,6 +296,58 @@ proxy = "http://127.0.0.1:3000"
 connection. Over HTTP/2, browsers open a separate HTTP/1.1 connection for
 WebSockets (NgirX does not offer RFC 8441 extended CONNECT).
 
+### Rewrites and redirects
+
+A **redirect route** answers every request it matches with a redirect, like
+nginx's `return 301 ...`:
+
+```toml
+[[route]]
+host = "www.example.com"
+redirect = "https://example.com$request_uri"
+# redirect_code = 301   # 301 (default), 302, 303, 307 or 308
+```
+
+**Rewrite rules** change the path of a request before the route handles
+it, or turn it into a redirect, like nginx's `rewrite`. Rules are tried in
+order and the first match wins:
+
+```toml
+[[route]]
+path = "/"
+proxy = "http://127.0.0.1:3000"
+
+# Internal rewrite: the upstream gets /v2/users?page=2 for /api/v1/users?page=2.
+[[route.rewrite]]
+match = "^/api/v1/(.*)$"
+to = "/v2/$1"
+
+# Redirect: an absolute URL redirects with 302 unless `redirect` is set.
+[[route.rewrite]]
+match = "^/blog/(?P<slug>[a-z0-9-]+)/?$"
+to = "https://blog.example.com/posts/${slug}"
+redirect = 301
+```
+
+| `[[route.rewrite]]` key | Default | Description |
+|---|---|---|
+| `match` | required | Regex matched against the request path (without the query, still percent-encoded). |
+| `to` | required | New path (starting with `/`) or URL. |
+| `redirect` | none | Redirect with this status instead of rewriting. A `to` starting with `http://` or `https://` always redirects, with `302` if unset. |
+
+- `to` and `redirect` can use capture groups (`$1`, `${1}`, `${name}`) and
+  the variables `$scheme`, `$host` (no port), `$request_uri` (path and
+  query as received), `$uri` (path) and `$query` (also `$args`). Write `$$`
+  for a literal `$`. Unknown variables and missing groups are config
+  errors.
+- The request's query string is kept. When `to` has its own `?query`, the
+  original query is appended after `&`.
+- An internally rewritten path is used as is: `strip_prefix` does not apply
+  to it, and the request stays on the same route (no second route lookup).
+- The regex syntax is that of the Rust
+  [`regex-lite`](https://docs.rs/regex-lite) crate: like Perl/PCRE
+  without look-around and backreferences; `\d`, `\w` and `\s` are ASCII only.
+
 ## `[compression]`
 
 ```toml
@@ -368,6 +424,7 @@ key = "/etc/ngirx/apps/privkey.pem"
 | `http2` | `true` | Offer HTTP/2 via ALPN. |
 | `http2_max_concurrent_streams` | `100` | Parallel requests per HTTP/2 connection. Lower means less memory per client. |
 | `handshake_timeout_secs` | `10` | Close connections that do not finish the TLS handshake in time. |
+| `redirect_http` | `false` | Answer every plain HTTP request with `301` to the same URL on HTTPS (ACME challenges are still answered). |
 
 | `[[tls.cert]]` key | Default | Description |
 |---|---|---|
@@ -397,4 +454,4 @@ How certificates are chosen and how ACME works is described in
 | `[compression]` | `server.workers`, `server.shutdown_timeout_secs`, `server.header_read_timeout_secs` |
 | `log.access_log` | `log.level`, `log.format` |
 | `[[tls.cert]]`, `[tls.acme]` | `tls.http2_max_concurrent_streams` |
-| `tls.http2`, `tls.handshake_timeout_secs` | |
+| `tls.http2`, `tls.handshake_timeout_secs`, `tls.redirect_http` | |
