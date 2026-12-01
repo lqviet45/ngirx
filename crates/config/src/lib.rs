@@ -127,6 +127,22 @@ pub struct StreamConfig {
     /// UDP: upper bound on concurrent client sessions. Default 1024.
     #[serde(default = "default_udp_sessions")]
     pub max_sessions: usize,
+    /// TCP: upper bound on open connections; new ones beyond it are closed
+    /// right away. Default 1024.
+    #[serde(default = "default_stream_connections")]
+    pub max_connections: usize,
+    /// UDP: largest reply datagram from the upstream, in bytes; longer ones
+    /// are truncated. Default 4096 (enough for DNS with EDNS).
+    #[serde(default = "default_max_datagram")]
+    pub max_datagram_bytes: usize,
+}
+
+fn default_stream_connections() -> usize {
+    1024
+}
+
+fn default_max_datagram() -> usize {
+    4096
 }
 
 fn default_stream_connect_timeout() -> u64 {
@@ -168,8 +184,11 @@ impl StreamConfig {
         if self.connect_timeout_secs == 0 || self.idle_timeout_secs == Some(0) {
             return err("timeouts must be greater than 0".into());
         }
-        if self.max_sessions == 0 {
-            return err("max_sessions must be greater than 0".into());
+        if self.max_sessions == 0 || self.max_connections == 0 {
+            return err("max_sessions and max_connections must be greater than 0".into());
+        }
+        if !(512..=65_535).contains(&self.max_datagram_bytes) {
+            return err("max_datagram_bytes must be between 512 and 65535".into());
         }
         if let Err(e) = AccessRules::parse(&self.access) {
             return err(e);

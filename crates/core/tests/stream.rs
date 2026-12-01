@@ -81,6 +81,11 @@ async fn forwards_tcp_and_udp() {
         listen = "127.0.0.1:0"
         upstreams = ["{tcp_up}"]
         access = ["deny all"]
+
+        [[stream]]
+        listen = "127.0.0.1:0"
+        upstreams = ["{tcp_up}"]
+        max_connections = 1
         "#
     );
     let (addrs, _stop) = start(&config).await;
@@ -103,6 +108,17 @@ async fn forwards_tcp_and_udp() {
         assert_eq!(&buf[..n], format!("echo:{msg}").as_bytes());
     }
 
+    // Beyond max_connections, new connections are closed.
+    let mut first = TcpStream::connect(addrs[3]).await.unwrap();
+    let mut buf = [0u8; 3];
+    first.read_exact(&mut buf).await.unwrap();
+    let mut second = TcpStream::connect(addrs[3]).await.unwrap();
+    let mut rest = Vec::new();
+    let r =
+        tokio::time::timeout(Duration::from_secs(5), second.read_to_end(&mut rest)).await.unwrap();
+    assert!(r.is_err() || rest.is_empty());
+    drop(first);
+
     // Denied clients are disconnected without data.
     let mut c = TcpStream::connect(addrs[2]).await.unwrap();
     let mut buf = Vec::new();
@@ -121,6 +137,8 @@ fn rejects_bad_streams() {
     assert!(err("upstreams = [\"http://a:1\"]").contains("host:port"));
     assert!(err("upstreams = [\"a\"]").contains("host:port"));
     assert!(err("upstreams = [\"a:1\"]\naccess = [\"allow x\"]").contains("not an IP"));
+    assert!(err("upstreams = [\"a:1\"]\nmax_datagram_bytes = 100").contains("max_datagram_bytes"));
+    assert!(err("upstreams = [\"a:1\"]\nmax_connections = 0").contains("max_connections"));
     // Streams alone are a valid config.
     assert!(
         Config::from_toml("[[stream]]\nlisten = \"127.0.0.1:9\"\nupstreams = [\"a:1\"]\n").is_ok()

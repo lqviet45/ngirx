@@ -11,6 +11,7 @@ use std::time::Duration;
 use ngirx_config::{AccessRules, StreamConfig};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{lookup_host, TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -26,6 +27,12 @@ struct Target {
     connect_timeout: Duration,
     idle_timeout: Duration,
     max_sessions: usize,
+    /// TCP: open connection slots.
+    connections: Arc<Semaphore>,
+    max_datagram: usize,
+    /// UDP: upstream addresses, resolved once at startup so a slow DNS
+    /// lookup never stalls the receive loop.
+    udp_addrs: Vec<SocketAddr>,
 }
 
 impl Target {
@@ -38,6 +45,9 @@ impl Target {
             connect_timeout: cfg.connect_timeout(),
             idle_timeout: cfg.idle_timeout(),
             max_sessions: cfg.max_sessions,
+            connections: Arc::new(Semaphore::new(cfg.max_connections)),
+            max_datagram: cfg.max_datagram_bytes,
+            udp_addrs: Vec::new(),
         }
     }
 
@@ -59,7 +69,18 @@ enum Bound {
 
 impl StreamListener {
     pub async fn bind(cfg: &StreamConfig) -> io::Result<Self> {
-        let target = Arc::new(Target::new(cfg));
+        let mut target = Target::new(cfg);
+        if cfg.protocol == ngirx_config::StreamProtocol::Udp {
+            for upstream in &cfg.upstreams {
+                match lookup_host(upstream.as_str()).await?.next() {
+                    Some(addr) => target.udp_addrs.push(addr),
+                    None => {
+                        return Err(io::Error::other(format!("{upstream} has no address")));
+                    }
+                }
+            }
+        }
+        let target = Arc::new(target);
         Ok(Self(match cfg.protocol {
             ngirx_config::StreamProtocol::Tcp => {
                 Bound::Tcp(TcpListener::bind(cfg.listen).await?, target)
@@ -109,10 +130,15 @@ async fn serve_tcp(
             tracing::info!(target: "ngirx::access", %remote, stream = ?local, "stream connection denied");
             continue;
         }
+        let Ok(slot) = target.connections.clone().try_acquire_owned() else {
+            tracing::warn!(%remote, stream = ?local, "stream connection limit reached, closing");
+            continue;
+        };
         let _ = client.set_nodelay(true);
         let target = target.clone();
         let stop = stop.clone();
         tasks.spawn(async move {
+            let _slot = slot;
             let Some((upstream, addr)) = connect(&target).await else {
                 tracing::warn!(%remote, "no stream upstream reachable");
                 return;
@@ -258,7 +284,7 @@ async fn serve_udp(
                     client,
                     session.clone(),
                     sessions.clone(),
-                    target.idle_timeout,
+                    (target.idle_timeout, target.max_datagram),
                     stop.clone(),
                 ));
                 session
@@ -272,9 +298,10 @@ async fn serve_udp(
 }
 
 async fn udp_connect(target: &Target) -> Option<UdpSocket> {
-    for upstream in target.order() {
-        let Ok(mut addrs) = lookup_host(upstream).await else { continue };
-        let Some(addr) = addrs.next() else { continue };
+    let n = target.udp_addrs.len();
+    let start = target.next.fetch_add(1, Ordering::Relaxed) % n;
+    for i in 0..n {
+        let addr = target.udp_addrs[(start + i) % n];
         let bind: SocketAddr =
             if addr.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
         let Ok(sock) = UdpSocket::bind(bind).await else { continue };
@@ -291,10 +318,10 @@ async fn udp_replies(
     client: SocketAddr,
     session: Arc<Session>,
     sessions: Arc<Mutex<HashMap<SocketAddr, Arc<Session>>>>,
-    idle: Duration,
+    (idle, max_datagram): (Duration, usize),
     stop: CancellationToken,
 ) {
-    let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut buf = vec![0u8; max_datagram];
     loop {
         let deadline = *session.last.lock().unwrap_or_else(|p| p.into_inner()) + idle;
         tokio::select! {

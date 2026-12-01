@@ -535,7 +535,9 @@ upstreams = ["127.0.0.1:5353"]
 | `connect_timeout_secs` | `10` | TCP: time to connect to an upstream before trying the next. |
 | `idle_timeout_secs` | `600` (TCP), `60` (UDP) | Close a connection / forget a UDP session after this long without traffic. |
 | `access` | none | `allow` / `deny` rules, as for [routes](#ip-access-rules). |
+| `max_connections` | `1024` | TCP: open connections; new ones beyond this are closed right away. |
 | `max_sessions` | `1024` | UDP: concurrent client sessions; datagrams from new clients beyond this are dropped. |
+| `max_datagram_bytes` | `4096` | UDP: largest reply from the upstream; longer replies are truncated. Raise it for protocols with big datagrams. |
 
 - TCP: when an upstream refuses or times out, the next one is tried. Bytes
   are copied both ways; each side's close is passed on. One line per
@@ -548,7 +550,10 @@ upstreams = ["127.0.0.1:5353"]
   dropped.
 - Streams are set up at startup: changing `[[stream]]` needs a restart (a
   reload that changes them is refused). Host names in `upstreams` are
-  resolved per connection / session.
+  resolved per TCP connection; UDP upstreams are resolved once at
+  startup.
+- Memory: about 32 KiB per open TCP connection and `max_datagram_bytes`
+  per UDP session, so the limits above bound what a stream can use.
 - No TLS termination or PROXY protocol for streams yet.
 
 ## `[metrics]`
