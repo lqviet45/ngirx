@@ -165,6 +165,11 @@ pub struct TlsConfig {
     /// `false`.
     #[serde(default)]
     pub redirect_http: bool,
+    /// Port put in `redirect_http` URLs. Default: the port of `listen`.
+    /// Set it when clients reach HTTPS on another port than NgirX listens
+    /// on, e.g. behind Docker's `-p 443:8443` (then `redirect_port = 443`).
+    #[serde(default)]
+    pub redirect_port: Option<u16>,
     /// Certificates, one table per certificate/key pair.
     #[serde(default, rename = "cert")]
     pub certs: Vec<CertConfig>,

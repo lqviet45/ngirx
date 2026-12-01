@@ -180,4 +180,11 @@ async fn redirects_http_to_https() {
     let loc = location(&res);
     let port = loc.strip_prefix("https://secure.test:").unwrap().strip_suffix("/a?b=1").unwrap();
     assert!(port.parse::<u16>().unwrap() > 0, "{loc}");
+
+    // redirect_port overrides the bound port (e.g. behind `-p 443:8443`).
+    let config =
+        config.replace("redirect_http = true", "redirect_http = true\nredirect_port = 443");
+    let (addr, _stop2) = start(&config).await;
+    let res = get(addr, "secure.test", "/a?b=1").await;
+    assert_eq!(location(&res), "https://secure.test/a?b=1");
 }

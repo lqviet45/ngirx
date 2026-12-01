@@ -160,7 +160,9 @@ redirect_http = true
 ```
 
 Every request on the plain listener then gets a `301` to the same host,
-path and query on HTTPS (with the port when `tls.listen` is not 443). ACME
+path and query on HTTPS (with the port when `tls.listen` is not 443). If
+clients reach HTTPS on a different port than NgirX listens on, for example
+with Docker's `-p 443:8443`, set `redirect_port = 443`. ACME
 HTTP-01 challenges are still answered on the plain listener, so automatic
 certificates keep working. For a redirect of only some hosts, use a
 [redirect route](configuration.md#rewrites-and-redirects) instead; note

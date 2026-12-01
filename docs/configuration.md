@@ -332,7 +332,7 @@ redirect = 301
 | `[[route.rewrite]]` key | Default | Description |
 |---|---|---|
 | `match` | required | Regex matched against the request path (without the query, still percent-encoded). |
-| `to` | required | New path (starting with `/`) or URL. |
+| `to` | required | New path or URL. An internal rewrite must start with `/`, `$uri` or `$request_uri`; one starting with `http://`, `https://` or `$scheme` is a URL. |
 | `redirect` | none | Redirect with this status instead of rewriting. A `to` starting with `http://` or `https://` always redirects, with `302` if unset. |
 
 - `to` and `redirect` can use capture groups (`$1`, `${1}`, `${name}`) and
@@ -341,7 +341,8 @@ redirect = 301
   for a literal `$`. Unknown variables and missing groups are config
   errors.
 - The request's query string is kept. When `to` has its own `?query`, the
-  original query is appended after `&`.
+  original query is appended after `&`. A `to` ending in a bare `?` drops
+  the original query (as in nginx).
 - An internally rewritten path is used as is: `strip_prefix` does not apply
   to it, and the request stays on the same route (no second route lookup).
 - The regex syntax is that of the Rust
@@ -425,6 +426,7 @@ key = "/etc/ngirx/apps/privkey.pem"
 | `http2_max_concurrent_streams` | `100` | Parallel requests per HTTP/2 connection. Lower means less memory per client. |
 | `handshake_timeout_secs` | `10` | Close connections that do not finish the TLS handshake in time. |
 | `redirect_http` | `false` | Answer every plain HTTP request with `301` to the same URL on HTTPS (ACME challenges are still answered). |
+| `redirect_port` | port of `listen` | HTTPS port used in `redirect_http` URLs, for port mapping (Docker `-p 443:8443`). |
 
 | `[[tls.cert]]` key | Default | Description |
 |---|---|---|
@@ -454,4 +456,4 @@ How certificates are chosen and how ACME works is described in
 | `[compression]` | `server.workers`, `server.shutdown_timeout_secs`, `server.header_read_timeout_secs` |
 | `log.access_log` | `log.level`, `log.format` |
 | `[[tls.cert]]`, `[tls.acme]` | `tls.http2_max_concurrent_streams` |
-| `tls.http2`, `tls.handshake_timeout_secs`, `tls.redirect_http` | |
+| `tls.http2`, `tls.handshake_timeout_secs`, `tls.redirect_http`, `tls.redirect_port` | |

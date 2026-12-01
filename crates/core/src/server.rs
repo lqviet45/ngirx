@@ -40,6 +40,8 @@ struct State {
     router: Router,
     /// `tls.redirect_http`: send plain HTTP requests to HTTPS.
     redirect_http: bool,
+    /// `tls.redirect_port`, if set.
+    redirect_port: Option<u16>,
     access_log: bool,
     compression: CompressionConfig,
     /// Stops this state's health check tasks when it is replaced or dropped.
@@ -60,6 +62,7 @@ impl State {
         Ok(Self {
             router,
             redirect_http: config.tls.as_ref().is_some_and(|t| t.redirect_http),
+            redirect_port: config.tls.as_ref().and_then(|t| t.redirect_port),
             access_log: config.log.access_log,
             compression: config.compression.clone(),
             health_checks,
@@ -661,7 +664,10 @@ async fn handle(
 
     if scheme == Scheme::Http && state.redirect_http && !host.is_empty() {
         let pq = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
-        let mut res = redirect_response(&https_url(&host, shared.https_port, pq), 301);
+        let mut res = redirect_response(
+            &https_url(&host, state.redirect_port.or(shared.https_port), pq),
+            301,
+        );
         res.headers_mut().insert(header::SERVER, HeaderValue::from_static(SERVER_HEADER));
         shared.metrics.unmatched().observe(res.status().as_u16(), start.elapsed());
         if state.access_log {

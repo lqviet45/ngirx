@@ -157,6 +157,19 @@ impl Template {
         Ok(Self { parts })
     }
 
+    /// What the expansion is known to start with, from its first part.
+    fn start(&self) -> Start {
+        match self.parts.first() {
+            Some(Part::Lit(s)) if s.starts_with("http://") || s.starts_with("https://") => {
+                Start::Url
+            }
+            Some(Part::Lit(s)) if s.starts_with('/') => Start::Path,
+            Some(Part::Var(Var::Scheme)) => Start::Url,
+            Some(Part::Var(Var::Uri | Var::RequestUri)) => Start::Path,
+            _ => Start::Unknown,
+        }
+    }
+
     /// Fills in the template. `groups` are the capture groups (missing
     /// optional groups expand to nothing).
     pub fn expand(&self, vars: &RequestVars<'_>, groups: &[Option<&str>]) -> String {
@@ -170,6 +183,13 @@ impl Template {
         }
         out
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Path,
+    Url,
+    Unknown,
 }
 
 /// Redirect statuses accepted in the config.
@@ -203,18 +223,19 @@ impl RewriteRule {
         let regex = Regex::new(&cfg.pattern)
             .map_err(|e| format!("rewrite match {:?} is not a valid regex: {e}", cfg.pattern))?;
         let to = Template::parse(&cfg.to, Some(&regex))?;
-        let absolute = cfg.to.starts_with("http://") || cfg.to.starts_with("https://");
+        let start = to.start();
         let redirect = match cfg.redirect {
             Some(code) => {
                 check_redirect_code(code)?;
                 Some(code)
             }
-            None if absolute => Some(302),
+            None if start == Start::Url => Some(302),
             None => None,
         };
-        if redirect.is_none() && !cfg.to.starts_with('/') && !cfg.to.starts_with('$') {
+        if redirect.is_none() && start != Start::Path {
             return Err(format!(
-                "rewrite to {:?} must start with '/' (or set `redirect` for a redirect)",
+                "rewrite to {:?} must start with '/', $uri or $request_uri (or set `redirect` \
+                 for a redirect)",
                 cfg.to
             ));
         }
@@ -224,7 +245,8 @@ impl RewriteRule {
     /// Applies the rule if its regex matches `vars.path`.
     ///
     /// When the replacement has its own `?query`, the request's query is
-    /// appended to it after `&`; otherwise the request's query is kept.
+    /// appended to it after `&`; a replacement ending in a bare `?` drops the
+    /// request's query (like nginx); otherwise the request's query is kept.
     pub fn apply(&self, vars: &RequestVars<'_>) -> Option<Rewritten> {
         let caps = self.regex.captures(vars.path)?;
         let groups: Vec<Option<&str>> =
@@ -232,10 +254,9 @@ impl RewriteRule {
         let out = self.to.expand(vars, &groups);
         let (path, query) = match out.split_once('?') {
             Some((p, q)) => {
-                let q = match (q.is_empty(), vars.query) {
-                    (_, None) | (_, Some("")) => q.to_owned(),
-                    (true, Some(orig)) => orig.to_owned(),
-                    (false, Some(orig)) => format!("{q}&{orig}"),
+                let q = match vars.query {
+                    Some(orig) if !q.is_empty() && !orig.is_empty() => format!("{q}&{orig}"),
+                    _ => q.to_owned(),
                 };
                 (p.to_owned(), (!q.is_empty()).then_some(q))
             }
@@ -251,7 +272,9 @@ impl RewriteRule {
                 Rewritten::Redirect { location, code }
             }
             None => {
-                let path = if path.is_empty() { "/".to_owned() } else { path };
+                // Validation makes sure `to` starts with a path; this only
+                // guards against odd expansions.
+                let path = if path.starts_with('/') { path } else { format!("/{path}") };
                 Rewritten::Internal { path, query }
             }
         })
@@ -288,11 +311,16 @@ mod tests {
             r.apply(&VARS),
             Some(Rewritten::Internal { path: "/v2/a/b".into(), query: Some("lang=en&x=1".into()) })
         );
-        // A trailing '?' keeps the original query only.
+        // A trailing '?' drops the original query, like nginx.
         let r = rule("^/old/(.*)$", "/v2/$1?", None);
         assert_eq!(
-            r.apply(&RequestVars { query: None, ..VARS }),
+            r.apply(&VARS),
             Some(Rewritten::Internal { path: "/v2/a/b".into(), query: None })
+        );
+        let r = rule("^/old/(.*)$", "$uri/x", None);
+        assert_eq!(
+            r.apply(&VARS),
+            Some(Rewritten::Internal { path: "/old/a/b/x".into(), query: Some("x=1".into()) })
         );
     }
 
@@ -306,6 +334,18 @@ mod tests {
                 code: 302
             })
         );
+        // `$scheme` at the start is an absolute URL, so it redirects.
+        let r = rule("^/old/.*$", "$scheme://$host/new", None);
+        assert_eq!(
+            r.apply(&VARS),
+            Some(Rewritten::Redirect { location: "http://example.com/new?x=1".into(), code: 302 })
+        );
+        // A group at the start is fine for a redirect (relative Location).
+        let r = rule("^/go/(.*)$", "$1", Some(302));
+        assert!(matches!(
+            r.apply(&RequestVars { path: "/go/a", ..VARS }),
+            Some(Rewritten::Redirect { .. })
+        ));
         let r = rule("^/old(/.*)?$", "/new$1", Some(301));
         assert_eq!(
             r.apply(&RequestVars { path: "/old", query: None, ..VARS }),
@@ -329,5 +369,8 @@ mod tests {
         assert!(err("^/(a)$", "/$2", None).contains("no such group"));
         assert!(err("^/a$", "/b", Some(200)).contains("must be 301"));
         assert!(err("^/a$", "b", None).contains("must start with '/'"));
+        // Expansions that might not be a path cannot be internal rewrites.
+        assert!(err("^/go/(.*)$", "$1", None).contains("must start with '/'"));
+        assert!(err("^/(.*)$", "$host/x", None).contains("must start with '/'"));
     }
 }
