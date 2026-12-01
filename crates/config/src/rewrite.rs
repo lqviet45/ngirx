@@ -3,11 +3,15 @@
 //! Both use a small template language:
 //!
 //! - `$1`, `${1}`, `${name}`: a capture group of the rule's regex;
-//! - `$scheme`, `$host`, `$request_uri`, `$uri`, `$query`: request values;
+//! - `$scheme`, `$host`, `$request_uri`, `$uri`, `$query`, `$remote_addr`,
+//!   `$server_port`: request values;
 //! - `$$`: a literal `$`.
 //!
 //! Templates are parsed once when the config is loaded, so unknown variables
 //! and missing groups are config errors, not runtime surprises.
+
+use std::fmt::Write as _;
+use std::net::IpAddr;
 
 use regex_lite::Regex;
 use serde::Deserialize;
@@ -36,6 +40,8 @@ pub enum Var {
     RequestUri,
     Uri,
     Query,
+    RemoteAddr,
+    ServerPort,
 }
 
 impl Var {
@@ -46,6 +52,8 @@ impl Var {
             "request_uri" => Self::RequestUri,
             "uri" => Self::Uri,
             "query" | "args" => Self::Query,
+            "remote_addr" => Self::RemoteAddr,
+            "server_port" => Self::ServerPort,
             _ => return None,
         })
     }
@@ -59,6 +67,10 @@ pub struct RequestVars<'a> {
     /// Path as received, still percent-encoded.
     pub path: &'a str,
     pub query: Option<&'a str>,
+    /// The client's address (the TCP peer).
+    pub remote_addr: IpAddr,
+    /// Port of the listener that accepted the request.
+    pub server_port: u16,
 }
 
 impl RequestVars<'_> {
@@ -68,6 +80,12 @@ impl RequestVars<'_> {
             Var::Host => out.push_str(self.host),
             Var::Uri => out.push_str(self.path),
             Var::Query => out.push_str(self.query.unwrap_or("")),
+            Var::RemoteAddr => {
+                let _ = write!(out, "{}", self.remote_addr);
+            }
+            Var::ServerPort => {
+                let _ = write!(out, "{}", self.server_port);
+            }
             Var::RequestUri => {
                 out.push_str(self.path);
                 if let Some(q) = self.query {
@@ -141,7 +159,7 @@ impl Template {
                 Part::Group(i)
             } else {
                 return Err(format!(
-                    "unknown variable ${name} in {text:?} (known: $scheme, $host, $request_uri, $uri, $query, and capture groups)"
+                    "unknown variable ${name} in {text:?} (known: $scheme, $host, $request_uri, $uri, $query, $remote_addr, $server_port, and capture groups)"
                 ));
             };
             if !lit.is_empty() {
@@ -297,9 +315,16 @@ impl RewriteRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
-    const VARS: RequestVars<'static> =
-        RequestVars { scheme: "http", host: "example.com", path: "/old/a/b", query: Some("x=1") };
+    const VARS: RequestVars<'static> = RequestVars {
+        scheme: "http",
+        host: "example.com",
+        path: "/old/a/b",
+        query: Some("x=1"),
+        remote_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)),
+        server_port: 8443,
+    };
 
     fn rule(pattern: &str, to: &str, redirect: Option<u16>) -> RewriteRule {
         RewriteRule::compile(&RewriteConfig { pattern: pattern.into(), to: to.into(), redirect })
@@ -370,6 +395,8 @@ mod tests {
     fn templates() {
         let t = Template::parse("$scheme://$host$request_uri $$ $uri|$query", None).unwrap();
         assert_eq!(t.expand(&VARS, &[]), "http://example.com/old/a/b?x=1 $ /old/a/b|x=1");
+        let t = Template::parse("$remote_addr:$server_port", None).unwrap();
+        assert_eq!(t.expand(&VARS, &[]), "192.0.2.7:8443");
         assert!(Template::parse("$nope", None).unwrap_err().contains("unknown variable"));
         assert!(Template::parse("$1", None).unwrap_err().contains("no regex"));
         assert!(Template::parse("${host", None).unwrap_err().contains("unclosed"));

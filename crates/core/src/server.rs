@@ -31,7 +31,7 @@ use crate::body::{self, Body};
 use crate::cache;
 use crate::compress;
 use crate::metrics::{Listener, Metrics};
-use crate::proxy::{Peer, Proxy, ProxyError};
+use crate::proxy::{Forward, Peer, Proxy, ProxyError};
 use crate::router::{normalize_host, Router};
 use crate::stream::StreamListener;
 use crate::upstream;
@@ -58,9 +58,14 @@ impl State {
         let mut router = Router::new(config)?;
         router.attach_metrics(metrics);
         let health_checks = CancellationToken::new();
-        for (pool, hc) in router.pools() {
+        for (pool, hc, tls) in router.pools() {
             if let Some(hc) = hc {
-                upstream::spawn_health_checks(pool.clone(), hc.clone(), health_checks.clone());
+                upstream::spawn_health_checks(
+                    pool.clone(),
+                    hc.clone(),
+                    tls.cloned(),
+                    health_checks.clone(),
+                );
             }
         }
         Ok(Self {
@@ -138,8 +143,11 @@ struct Shared {
     tls: ArcSwapOption<TlsState>,
     proxy: Proxy,
     fixed: Fixed,
-    /// Port the HTTPS listener is bound to, for `tls.redirect_http`.
+    /// Port the HTTPS listener is bound to, for `tls.redirect_http` and
+    /// `$server_port`.
     https_port: Option<u16>,
+    /// Port the plain listener is bound to, for `$server_port`.
+    http_port: u16,
     metrics: Arc<Metrics>,
     /// Every connection task; its length is the open connection count.
     tasks: TaskTracker,
@@ -361,6 +369,7 @@ impl Server {
             tls: ArcSwapOption::new(tls),
             proxy: Proxy::new(),
             https_port: tls_listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port()),
+            http_port: listener.local_addr().map_or(fixed.listen.port(), |a| a.port()),
             fixed,
             metrics,
             tasks: TaskTracker::new(),
@@ -644,6 +653,32 @@ fn is_upstream_failure<T>(result: &Result<T, ProxyError>) -> bool {
     )
 }
 
+/// `Content-Length` of a request, when present and valid.
+fn content_length(headers: &http::HeaderMap) -> Option<u64> {
+    headers.get(header::CONTENT_LENGTH)?.to_str().ok()?.trim().parse().ok()
+}
+
+/// Expands header rules for one request. Values that are not valid header
+/// values after expansion (e.g. from odd request data) are skipped.
+fn expand_headers(
+    rules: &[ngirx_config::HeaderRule],
+    vars: &RequestVars<'_>,
+) -> Vec<(header::HeaderName, Option<HeaderValue>)> {
+    rules
+        .iter()
+        .filter_map(|rule| match rule.expand(vars) {
+            None => Some((rule.name.clone(), None)),
+            Some(text) => match HeaderValue::from_str(&text) {
+                Ok(v) => Some((rule.name.clone(), Some(v))),
+                Err(_) => {
+                    tracing::debug!(header = %rule.name, "header value is not valid, skipped");
+                    None
+                }
+            },
+        })
+        .collect()
+}
+
 /// A redirect response with an empty body.
 fn redirect_response(location: &str, code: u16) -> Response<Body> {
     let Ok(value) = HeaderValue::from_str(location) else {
@@ -716,7 +751,13 @@ async fn handle(
     let mut upstream_label = String::from("-");
     let mut auth_user = String::from("-");
 
-    if scheme == Scheme::Http && state.redirect_http && !host.is_empty() {
+    // Challenges that NgirX does not answer itself (certbot's webroot) are
+    // routed normally, so a route can serve them from a directory.
+    if scheme == Scheme::Http
+        && state.redirect_http
+        && !host.is_empty()
+        && !path.starts_with(acme::CHALLENGE_PREFIX)
+    {
         let pq = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
         let mut res = redirect_response(
             &https_url(&host, state.redirect_port.or(shared.https_port), pq),
@@ -732,6 +773,19 @@ async fn handle(
         return Ok(res);
     }
 
+    let server_port = match scheme {
+        Scheme::Http => shared.http_port,
+        Scheme::Https => shared.https_port.unwrap_or(443),
+    };
+    let query = req.uri().query().map(str::to_owned);
+    let vars = RequestVars {
+        scheme: scheme.as_str(),
+        host: &host,
+        path: &path,
+        query: query.as_deref(),
+        remote_addr: remote.ip(),
+        server_port,
+    };
     let found = state.router.find(&host, &path);
     // Rate limiting runs before any work for the route (exactly once).
     let refused = found.and_then(|r| r.limiter.as_ref()).and_then(|l| l.check(remote.ip()).err());
@@ -750,13 +804,11 @@ async fn handle(
         }
         Some(route) => 'route: {
             route_label = route.label();
-            let query = req.uri().query().map(str::to_owned);
-            let vars = RequestVars {
-                scheme: scheme.as_str(),
-                host: &host,
-                path: &path,
-                query: query.as_deref(),
-            };
+            if let (Some(limit), Some(len)) = (route.max_body, content_length(req.headers())) {
+                if len > limit {
+                    break 'route body::status_response(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+            }
             let mut rewritten = None;
             if let Some(out) = route.rewrites.iter().find_map(|rule| rule.apply(&vars)) {
                 match out {
@@ -782,6 +834,11 @@ async fn handle(
             let rewritten = rewritten.unwrap_or_else(|| route.rewrite_path(&path).into_owned());
             // Like nginx, rewrites and redirects run before access checks.
             let is_redirect = matches!(route.action, RouteAction::Redirect { .. });
+            if let RouteAction::Status(code) = route.action {
+                break 'route body::status_response(
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::NOT_FOUND),
+                );
+            }
             if let (Some(access), false) = (&route.access, is_redirect) {
                 if !access.allows(remote.ip()) {
                     if let Some(m) = &route.metrics {
@@ -854,23 +911,33 @@ async fn handle(
                         && req.body().is_end_stream()
                         && !req.headers().contains_key(header::UPGRADE))
                     .then(|| (req.uri().clone(), req.version(), req.headers().clone()));
-                    let req = req.map(|b| b.map_err(|e| Box::new(e) as body::BoxError).boxed());
+                    let too_large = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let req = req.map(|b| {
+                        let b = b.map_err(|e| Box::new(e) as body::BoxError).boxed();
+                        match route.max_body {
+                            Some(limit) => body::limited(b, limit, too_large.clone()),
+                            None => b,
+                        }
+                    });
+                    let extra = expand_headers(&route.request_headers, &vars);
+                    let mut fwd = Forward {
+                        upstream: &proxy.upstreams[0],
+                        path: &rewritten,
+                        preserve_host: proxy.preserve_host,
+                        timeout: proxy.timeout,
+                        peer,
+                        http2: proxy.http2,
+                        tls: route.tls.as_ref(),
+                        headers: &extra,
+                    };
 
                     let pick = pool.pick(remote.ip());
                     upstream_label = pick.target().uri.to_string();
-                    let mut result = shared
-                        .proxy
-                        .forward(
-                            req,
-                            &pick.target().uri,
-                            &rewritten,
-                            proxy.preserve_host,
-                            proxy.timeout,
-                            peer,
-                            proxy.http2,
-                        )
-                        .await;
-                    pool.report(pick.target(), !is_upstream_failure(&result));
+                    fwd.upstream = &pick.target().uri;
+                    let mut result = shared.proxy.forward(req, &fwd).await;
+                    let body_too_large = too_large.load(std::sync::atomic::Ordering::Relaxed);
+                    // A client that sent too much is not the upstream's fault.
+                    pool.report(pick.target(), body_too_large || !is_upstream_failure(&result));
 
                     if let (Err(e), Some((uri, version, headers))) = (&result, replay) {
                         if e.is_connect() {
@@ -882,18 +949,8 @@ async fn handle(
                             *again.version_mut() = version;
                             *again.headers_mut() = headers;
                             upstream_label = retry.target().uri.to_string();
-                            result = shared
-                                .proxy
-                                .forward(
-                                    again,
-                                    &retry.target().uri,
-                                    &rewritten,
-                                    proxy.preserve_host,
-                                    proxy.timeout,
-                                    peer,
-                                    proxy.http2,
-                                )
-                                .await;
+                            fwd.upstream = &retry.target().uri;
+                            result = shared.proxy.forward(again, &fwd).await;
                             pool.report(retry.target(), !is_upstream_failure(&result));
                         }
                     }
@@ -911,27 +968,48 @@ async fn handle(
                             }
                             _ => res,
                         },
+                        Err(_) if body_too_large => {
+                            body::status_response(StatusCode::PAYLOAD_TOO_LARGE)
+                        }
                         Err(e) => {
                             tracing::warn!(%remote, route = %route_label, upstream = %upstream_label, error = %e, "proxy error");
                             body::status_response(e.status())
                         }
                     }
                 }
-                RouteAction::Static { root, index } => {
+                RouteAction::Static { root, index, fallback } => {
                     let query = req.uri().query().map(str::to_owned);
-                    crate::static_files::serve(
-                        req.method(),
-                        req.headers(),
-                        root,
-                        index,
-                        &rewritten,
-                        query.as_deref(),
-                    )
-                    .await
+                    let (method, headers, query) = (req.method(), req.headers(), query.as_deref());
+                    let res =
+                        crate::static_files::serve(method, headers, root, index, &rewritten, query)
+                            .await;
+                    match fallback {
+                        Some(f) if res.status() == StatusCode::NOT_FOUND => {
+                            crate::static_files::serve(method, headers, root, index, f, query).await
+                        }
+                        _ => res,
+                    }
                 }
+                // Answered before access checks.
+                RouteAction::Status(code) => body::status_response(
+                    StatusCode::from_u16(*code).unwrap_or(StatusCode::NOT_FOUND),
+                ),
             }
         }
     };
+    let mut res = res;
+    if let Some(route) = found {
+        for (name, value) in expand_headers(&route.response_headers, &vars) {
+            match value {
+                Some(v) => {
+                    res.headers_mut().insert(name, v);
+                }
+                None => {
+                    res.headers_mut().remove(name);
+                }
+            }
+        }
+    }
 
     let mut res = compress::apply(res, &method, encoding, &state.compression);
     res.headers_mut().entry(header::SERVER).or_insert(HeaderValue::from_static(SERVER_HEADER));

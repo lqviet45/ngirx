@@ -27,8 +27,10 @@
 //! ```
 
 pub mod access;
+pub mod headers;
 pub mod rewrite;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -37,6 +39,7 @@ use http::Uri;
 use serde::Deserialize;
 
 pub use access::AccessRules;
+pub use headers::HeaderRule;
 pub use rewrite::{RewriteConfig, RewriteRule, Template};
 
 /// Errors produced while loading or validating a config file.
@@ -697,6 +700,37 @@ pub struct RouteConfig {
     /// Regex rewrite rules, tried in order; the first match applies.
     #[serde(default)]
     pub rewrite: Vec<RewriteConfig>,
+    /// Answer every request with this status and an empty-ish body, like
+    /// nginx's `return 404;`. Instead of `proxy`/`root`/`redirect`.
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// Static routes: file served when the requested one does not exist,
+    /// like nginx's `try_files $uri /index.html` (single-page apps).
+    #[serde(default)]
+    pub fallback: Option<String>,
+    /// Largest request body accepted, in KiB, like nginx's
+    /// `client_max_body_size`. Larger bodies get `413`. Default: no limit.
+    #[serde(default)]
+    pub max_body_kb: Option<u64>,
+    /// Headers set on the request to the upstream, like nginx's
+    /// `proxy_set_header`. Applied after `X-Forwarded-*`, so they can
+    /// overwrite those. An empty value removes the header.
+    #[serde(default)]
+    pub request_headers: BTreeMap<String, String>,
+    /// Headers set on every response of this route, also errors, like
+    /// nginx's `add_header ... always`. An empty value removes the header.
+    #[serde(default)]
+    pub response_headers: BTreeMap<String, String>,
+    /// Verify the certificate of `https://` upstreams. Default `true`.
+    /// `false` accepts any certificate (self-signed backends on loopback,
+    /// like nginx's `proxy_ssl_verify off`); traffic is still encrypted but
+    /// not authenticated.
+    #[serde(default)]
+    pub upstream_tls_verify: Option<bool>,
+    /// PEM file with the CA certificates trusted for `https://` upstreams,
+    /// instead of the system's trust store.
+    #[serde(default)]
+    pub upstream_tls_ca: Option<PathBuf>,
     /// The included file this route came from and its position there;
     /// `None` for routes in the main file. Used in error messages.
     #[serde(skip)]
@@ -963,14 +997,36 @@ pub struct ProxyAction {
     pub health_check: Option<HealthCheckConfig>,
     /// Use HTTP/2 (h2c) to the upstreams.
     pub http2: bool,
+    /// TLS settings, when at least one upstream is `https://`.
+    pub tls: Option<UpstreamTls>,
+}
+
+/// How `https://` upstreams are verified.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UpstreamTls {
+    /// Check the certificate chain and name. `false` only when the config
+    /// says `upstream_tls_verify = false`.
+    pub verify: bool,
+    /// Trust these CAs instead of the system's.
+    pub ca: Option<PathBuf>,
 }
 
 /// What a validated route does with a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteAction {
     Proxy(ProxyAction),
-    Static { root: PathBuf, index: String },
-    Redirect { to: Template, code: u16 },
+    Static {
+        root: PathBuf,
+        index: String,
+        /// Path (from `root`) served when the file does not exist.
+        fallback: Option<String>,
+    },
+    Redirect {
+        to: Template,
+        code: u16,
+    },
+    /// A fixed status, like nginx's `return 404;`.
+    Status(u16),
 }
 
 /// Default for `max_fails`.
@@ -981,11 +1037,8 @@ pub const DEFAULT_FAIL_TIMEOUT: Duration = Duration::from_secs(10);
 fn parse_upstream(url: &str) -> Result<Uri, String> {
     let upstream: Uri = url.parse().map_err(|e| format!("invalid proxy URL {url:?}: {e}"))?;
     match upstream.scheme_str() {
-        Some("http") => {}
-        Some("https") => {
-            return Err("https upstreams are not supported yet (planned for a later release)".into())
-        }
-        _ => return Err(format!("proxy URL {url:?} must start with http://")),
+        Some("http" | "https") => {}
+        _ => return Err(format!("proxy URL {url:?} must start with http:// or https://")),
     }
     if upstream.authority().is_none() {
         return Err(format!("proxy URL {url:?} has no host"));
@@ -1056,19 +1109,51 @@ impl RouteConfig {
             }
         }
 
+        let request_headers = self.request_header_rules().map_err(err)?;
+        self.response_header_rules().map_err(err)?;
+        if self.max_body_kb == Some(0) {
+            return Err(err("max_body_kb must be greater than 0".into()));
+        }
+        let is_proxy = self.proxy.is_some() || self.upstreams.is_some();
+        if !request_headers.is_empty() && !is_proxy {
+            return Err(err("`request_headers` only applies to proxy routes".into()));
+        }
+        if (self.upstream_tls_verify.is_some() || self.upstream_tls_ca.is_some()) && !is_proxy {
+            return Err(err(
+                "`upstream_tls_verify` and `upstream_tls_ca` only apply to proxy routes".into(),
+            ));
+        }
+        if self.fallback.is_some() && self.root.is_none() {
+            return Err(err("`fallback` only applies to static (`root`) routes".into()));
+        }
+
+        let proxy_or_static = is_proxy
+            || self.root.is_some()
+            || self.index.is_some()
+            || self.preserve_host
+            || self.timeout_secs.is_some()
+            || self.balance.is_some()
+            || self.max_fails.is_some()
+            || self.fail_timeout_secs.is_some()
+            || self.health_check.is_some()
+            || self.upstream_http2;
+
+        if let Some(code) = self.status {
+            if proxy_or_static || self.redirect.is_some() || self.redirect_code.is_some() {
+                return Err(err(
+                    "a `status` route cannot also set proxy, static or redirect options".into(),
+                ));
+            }
+            if !(200..=599).contains(&code) || (300..=399).contains(&code) {
+                return Err(err(format!(
+                    "status {code} must be between 200 and 599 (use `redirect` for 3xx)"
+                )));
+            }
+            return Ok(RouteAction::Status(code));
+        }
+
         if let Some(to) = &self.redirect {
-            let others = self.proxy.is_some()
-                || self.upstreams.is_some()
-                || self.root.is_some()
-                || self.index.is_some()
-                || self.preserve_host
-                || self.timeout_secs.is_some()
-                || self.balance.is_some()
-                || self.max_fails.is_some()
-                || self.fail_timeout_secs.is_some()
-                || self.health_check.is_some()
-                || self.upstream_http2;
-            if others {
+            if proxy_or_static {
                 return Err(err(
                     "a `redirect` route cannot also set proxy or static options".into()
                 ));
@@ -1103,7 +1188,8 @@ impl RouteConfig {
         match (proxy_list, &self.root) {
             (Some(_), Some(_)) => Err(err("set either `proxy` or `root`, not both".into())),
             (None, None) => {
-                Err(err("one of `proxy`, `upstreams`, `root` or `redirect` is required".into()))
+                Err(err("one of `proxy`, `upstreams`, `root`, `redirect` or `status` is required"
+                    .into()))
             }
             (Some(urls), None) => {
                 let mut upstreams = Vec::with_capacity(urls.len());
@@ -1117,6 +1203,32 @@ impl RouteConfig {
                 if self.index.is_some() {
                     return Err(err("`index` only applies to static (`root`) routes".into()));
                 }
+                let any_https = upstreams.iter().any(|u| u.scheme_str() == Some("https"));
+                let tls = if any_https {
+                    if self.upstream_http2 {
+                        return Err(err(
+                            "`upstream_http2` works with http:// upstreams only (h2c); \
+                             HTTP/2 over TLS to upstreams is not supported yet"
+                                .into(),
+                        ));
+                    }
+                    let verify = self.upstream_tls_verify.unwrap_or(true);
+                    if !verify && self.upstream_tls_ca.is_some() {
+                        return Err(err(
+                            "`upstream_tls_ca` has no effect with `upstream_tls_verify = false`"
+                                .into(),
+                        ));
+                    }
+                    Some(UpstreamTls { verify, ca: self.upstream_tls_ca.clone() })
+                } else {
+                    if self.upstream_tls_verify.is_some() || self.upstream_tls_ca.is_some() {
+                        return Err(err(
+                            "`upstream_tls_verify` and `upstream_tls_ca` need an https:// upstream"
+                                .into(),
+                        ));
+                    }
+                    None
+                };
                 let timeout =
                     self.timeout_secs.map(Duration::from_secs).unwrap_or(DEFAULT_UPSTREAM_TIMEOUT);
                 if timeout.is_zero() {
@@ -1151,6 +1263,7 @@ impl RouteConfig {
                     fail_timeout,
                     health_check: self.health_check.clone(),
                     http2: self.upstream_http2,
+                    tls,
                 }))
             }
             (None, Some(root)) => {
@@ -1168,9 +1281,40 @@ impl RouteConfig {
                 {
                     return Err(err(format!("index {index:?} must be a plain file name")));
                 }
-                Ok(RouteAction::Static { root: root.clone(), index })
+                if let Some(f) = &self.fallback {
+                    let ok = f.starts_with('/')
+                        && !f.ends_with('/')
+                        && !f.contains(['\\', '\0', '?', '#', '%'])
+                        && f.split('/').all(|seg| seg != ".." && seg != ".");
+                    if !ok {
+                        return Err(err(format!(
+                            "fallback {f:?} must be a file path under `root` starting with '/', \
+                             e.g. \"/index.html\""
+                        )));
+                    }
+                }
+                Ok(RouteAction::Static {
+                    root: root.clone(),
+                    index,
+                    fallback: self.fallback.clone(),
+                })
             }
         }
+    }
+
+    /// Compiles `request_headers`.
+    pub fn request_header_rules(&self) -> Result<Vec<HeaderRule>, String> {
+        headers::parse(&self.request_headers, headers::Side::Request)
+    }
+
+    /// Compiles `response_headers`.
+    pub fn response_header_rules(&self) -> Result<Vec<HeaderRule>, String> {
+        headers::parse(&self.response_headers, headers::Side::Response)
+    }
+
+    /// `max_body_kb` in bytes.
+    pub fn max_body_bytes(&self) -> Option<u64> {
+        self.max_body_kb.map(|kb| kb.saturating_mul(1024))
     }
 }
 
@@ -1466,7 +1610,11 @@ mod tests {
         assert_eq!(cfg.routes.len(), 2);
         assert_eq!(
             cfg.routes[1].action(1).unwrap(),
-            RouteAction::Static { root: "/srv/www".into(), index: "home.html".into() }
+            RouteAction::Static {
+                root: "/srv/www".into(),
+                index: "home.html".into(),
+                fallback: None
+            }
         );
     }
 
@@ -1482,7 +1630,6 @@ mod tests {
         assert!(route_error("[[route]]\npath = \"api\"\nproxy = \"http://a\"")
             .contains("start with '/'"));
         assert!(route_error("[[route]]\nproxy = \"ftp://a\"").contains("http://"));
-        assert!(route_error("[[route]]\nproxy = \"https://a\"").contains("not supported yet"));
         assert!(
             route_error("[[route]]\nhost = \"a*.b\"\nproxy = \"http://a\"").contains("wildcards")
         );
@@ -1490,6 +1637,86 @@ mod tests {
             route_error("[[route]]\nroot = \"/x\"\nindex = \"../etc\"").contains("plain file name")
         );
         assert!(route_error("[[route]]\nproxy = \"http://a\"\nbogus = 1").contains("unknown field"));
+    }
+
+    #[test]
+    fn https_upstreams() {
+        let action = |toml: &str| {
+            let cfg = Config::from_toml(toml).unwrap();
+            let RouteAction::Proxy(p) = cfg.routes[0].action(0).unwrap() else { panic!() };
+            p
+        };
+        let p = action("[[route]]\nproxy = \"https://127.0.0.1:9443\"");
+        assert_eq!(p.tls, Some(UpstreamTls { verify: true, ca: None }));
+        let p = action("[[route]]\nproxy = \"https://a\"\nupstream_tls_verify = false");
+        assert_eq!(p.tls, Some(UpstreamTls { verify: false, ca: None }));
+        let p = action("[[route]]\nproxy = \"https://a\"\nupstream_tls_ca = \"/etc/ca.pem\"");
+        assert_eq!(p.tls.unwrap().ca, Some(PathBuf::from("/etc/ca.pem")));
+        assert_eq!(action("[[route]]\nproxy = \"http://a\"").tls, None);
+
+        assert!(route_error("[[route]]\nproxy = \"http://a\"\nupstream_tls_verify = false")
+            .contains("need an https:// upstream"));
+        assert!(route_error("[[route]]\nroot = \"/x\"\nupstream_tls_verify = false")
+            .contains("only apply to proxy routes"));
+        assert!(route_error(
+            "[[route]]\nproxy = \"https://a\"\nupstream_tls_verify = false\nupstream_tls_ca = \"/c\""
+        )
+        .contains("no effect"));
+        assert!(
+            route_error("[[route]]\nproxy = \"https://a\"\nupstream_http2 = true").contains("h2c")
+        );
+    }
+
+    #[test]
+    fn status_fallback_body_and_header_options() {
+        let cfg = Config::from_toml(
+            r#"
+            [[route]]
+            path = "/admin"
+            status = 404
+            response_headers = { "X-Content-Type-Options" = "nosniff" }
+
+            [[route]]
+            root = "/var/www/app"
+            fallback = "/index.html"
+
+            [[route]]
+            path = "/api"
+            proxy = "http://127.0.0.1:1"
+            max_body_kb = 6144
+            request_headers = { "X-Forwarded-For" = "$remote_addr", "X-Real-IP" = "$remote_addr" }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.routes[0].action(0).unwrap(), RouteAction::Status(404));
+        let RouteAction::Static { fallback, .. } = cfg.routes[1].action(1).unwrap() else {
+            panic!()
+        };
+        assert_eq!(fallback.as_deref(), Some("/index.html"));
+        assert_eq!(cfg.routes[2].max_body_bytes(), Some(6144 * 1024));
+        assert_eq!(cfg.routes[2].request_header_rules().unwrap().len(), 2);
+
+        assert!(route_error("[[route]]\nstatus = 301").contains("use `redirect`"));
+        assert!(route_error("[[route]]\nstatus = 99").contains("between 200 and 599"));
+        assert!(route_error("[[route]]\nstatus = 404\nproxy = \"http://a\"")
+            .contains("cannot also set"));
+        assert!(route_error("[[route]]\nproxy = \"http://a\"\nfallback = \"/i.html\"")
+            .contains("only applies to static"));
+        for bad in ["index.html", "/../x", "/a/", "/a\\\\b", "/a%2e"] {
+            let toml = format!("[[route]]\nroot = \"/x\"\nfallback = \"{bad}\"");
+            assert!(route_error(&toml).contains("must be a file path"), "{bad}");
+        }
+        assert!(route_error("[[route]]\nroot = \"/x\"\nmax_body_kb = 0").contains("greater than 0"));
+        assert!(route_error("[[route]]\nroot = \"/x\"\nrequest_headers = { X-A = \"1\" }")
+            .contains("only applies to proxy routes"));
+        assert!(route_error(
+            "[[route]]\nproxy = \"http://a\"\nrequest_headers = { Host = \"$host\" }"
+        )
+        .contains("preserve_host"));
+        assert!(route_error(
+            "[[route]]\nredirect = \"https://a\"\nresponse_headers = { X-A = \"$bogus\" }"
+        )
+        .contains("unknown variable"));
     }
 
     #[test]

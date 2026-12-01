@@ -128,13 +128,13 @@ Done:
 - [x] Load balancing and health checks, rate limiting *(0.3)*
 - [x] Prometheus metrics, automatic certificates via ACME HTTP-01 *(0.3)*
 - [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth, IP allow / deny, response cache, TCP / UDP streams, gRPC *(0.4)*
+- [x] HTTPS to upstreams, request / response header rules, request body limit, SPA fallback, `status` routes *(unreleased)*
 
 Planned, roughly in priority order:
 
-- [ ] HTTPS to upstreams (cleartext HTTP/2 is done)
 - [ ] Trusted `X-Forwarded-For` from known proxies (for rate limits behind a CDN)
-- [ ] SPA fallback (`try_files`), range requests and `ETag` for static files
-- [ ] Header rules (add / remove request and response headers)
+- [ ] Range requests and `ETag` for static files
+- [ ] HTTP/2 over TLS to upstreams (`grpcs://`)
 - [ ] zstd compression, pre-compressed static assets
 - [ ] ACME DNS-01 (wildcard certificates) and TLS-ALPN-01
 

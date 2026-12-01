@@ -12,13 +12,16 @@
 
 use std::sync::Arc;
 
-use ngirx_config::{AccessRules, Config, ConfigError, HealthCheckConfig, RewriteRule, RouteAction};
+use ngirx_config::{
+    AccessRules, Config, ConfigError, HeaderRule, HealthCheckConfig, RewriteRule, RouteAction,
+};
 
 use crate::auth::BasicAuth;
 use crate::cache::Cache;
 use crate::metrics::{Metrics, RouteMetrics};
 use crate::ratelimit::RateLimiter;
 use crate::upstream::UpstreamPool;
+use crate::upstream_tls::TlsUpstream;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HostPattern {
@@ -82,6 +85,14 @@ pub struct Route {
     pub limiter: Option<Arc<RateLimiter>>,
     /// Metrics for this route, once attached with [`Router::attach_metrics`].
     pub metrics: Option<Arc<RouteMetrics>>,
+    /// Client for `https://` upstreams.
+    pub tls: Option<TlsUpstream>,
+    /// `request_headers`, applied to proxied requests.
+    pub request_headers: Vec<HeaderRule>,
+    /// `response_headers`, applied to every response of the route.
+    pub response_headers: Vec<HeaderRule>,
+    /// `max_body_kb` in bytes.
+    pub max_body: Option<u64>,
 }
 
 impl Route {
@@ -129,9 +140,26 @@ impl Router {
             let action = rc.action(index).map_err(|e| rc.locate(e))?;
             let host = HostPattern::parse(rc.host.as_deref());
             let prefix = rc.path.trim_end_matches('/').to_owned();
-            let pool = match &action {
-                RouteAction::Proxy(p) => Some(Arc::new(UpstreamPool::new(p))),
-                RouteAction::Static { .. } | RouteAction::Redirect { .. } => None,
+            let route_err = |message: String| rc.locate(ConfigError::Route { index, message });
+            let (pool, tls) = match &action {
+                RouteAction::Proxy(p) => {
+                    let tls = match &p.tls {
+                        Some(cfg) => {
+                            if !cfg.verify {
+                                tracing::warn!(
+                                    host = ?rc.host, path = %rc.path,
+                                    "upstream_tls_verify = false: upstream certificates are not checked"
+                                );
+                            }
+                            Some(TlsUpstream::new(cfg).map_err(route_err)?)
+                        }
+                        None => None,
+                    };
+                    (Some(Arc::new(UpstreamPool::new(p))), tls)
+                }
+                RouteAction::Static { .. }
+                | RouteAction::Redirect { .. }
+                | RouteAction::Status(_) => (None, None),
             };
             let access = AccessRules::parse(&rc.access)
                 .map_err(|message| rc.locate(ConfigError::Route { index, message }))?;
@@ -159,6 +187,10 @@ impl Router {
                 pool,
                 limiter: rc.rate_limit.as_ref().map(|rl| Arc::new(RateLimiter::new(rl))),
                 metrics: None,
+                tls,
+                request_headers: rc.request_header_rules().map_err(route_err)?,
+                response_headers: rc.response_header_rules().map_err(route_err)?,
+                max_body: rc.max_body_bytes(),
             };
             match groups.iter_mut().find(|(h, _)| *h == host) {
                 Some((_, routes)) => {
@@ -196,10 +228,15 @@ impl Router {
     }
 
     /// Every upstream pool together with its route's health check settings.
-    pub fn pools(&self) -> impl Iterator<Item = (&Arc<UpstreamPool>, Option<&HealthCheckConfig>)> {
+    /// The route's TLS client comes along, for health checks of `https://`
+    /// upstreams.
+    pub fn pools(
+        &self,
+    ) -> impl Iterator<Item = (&Arc<UpstreamPool>, Option<&HealthCheckConfig>, Option<&TlsUpstream>)>
+    {
         self.groups.iter().flat_map(|(_, routes)| routes.iter()).filter_map(|r| {
             let RouteAction::Proxy(p) = &r.action else { return None };
-            r.pool.as_ref().map(|pool| (pool, p.health_check.as_ref()))
+            r.pool.as_ref().map(|pool| (pool, p.health_check.as_ref(), r.tls.as_ref()))
         })
     }
 

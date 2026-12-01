@@ -1,6 +1,7 @@
 //! Reverse proxy. Clients may speak HTTP/1.1 or HTTP/2; upstreams are
-//! reached over pooled HTTP/1.1, or cleartext HTTP/2 (h2c) for routes with
-//! `upstream_http2` (gRPC). Trailers are passed through either way.
+//! reached over pooled HTTP/1.1 (plain or TLS), or cleartext HTTP/2 (h2c)
+//! for routes with `upstream_http2` (gRPC). Trailers are passed through
+//! either way.
 //!
 //! HTTP/1.1 `Upgrade` requests (WebSocket and friends) get their own
 //! upstream connection; after a `101 Switching Protocols` the two sockets
@@ -15,10 +16,31 @@ use http_body_util::BodyExt;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 use crate::body::{self, Body};
 use crate::server::Scheme;
+use crate::upstream_tls::TlsUpstream;
+
+/// How to forward one request.
+pub struct Forward<'a> {
+    /// Upstream base URL.
+    pub upstream: &'a Uri,
+    /// Request path, already rewritten by the router.
+    pub path: &'a str,
+    pub preserve_host: bool,
+    pub timeout: Duration,
+    pub peer: Peer,
+    /// HTTP/2 (h2c) to the upstream.
+    pub http2: bool,
+    /// Client for `https://` upstreams.
+    pub tls: Option<&'a TlsUpstream>,
+    /// `request_headers`, already expanded; `None` removes the header.
+    /// Applied after the `X-Forwarded-*` headers.
+    pub headers: &'a [(HeaderName, Option<HeaderValue>)],
+}
 
 /// The client side of a proxied request.
 #[derive(Debug, Clone, Copy)]
@@ -122,19 +144,14 @@ impl Proxy {
         Self { client, h2_client }
     }
 
-    /// Forwards `req` to `upstream`, using `path` (already rewritten by the
-    /// router) as the request path.
-    #[allow(clippy::too_many_arguments)]
+    /// Forwards `req` as described by `fwd`.
     pub async fn forward(
         &self,
         mut req: Request<Body>,
-        upstream: &Uri,
-        path: &str,
-        preserve_host: bool,
-        timeout: Duration,
-        peer: Peer,
-        http2: bool,
+        fwd: &Forward<'_>,
     ) -> Result<Response<Body>, ProxyError> {
+        let Forward { upstream, path, preserve_host, timeout, peer, http2, tls, headers: extra } =
+            *fwd;
         let uri = upstream_uri(upstream, path, req.uri().query()).map_err(ProxyError::BadUri)?;
         // HTTP/2 clients send `:authority` (kept in the URI) instead of `Host`.
         let original_host =
@@ -174,19 +191,35 @@ impl Proxy {
         } else if let Some(host) = original_host {
             headers.insert(header::HOST, host);
         }
+        for (name, value) in extra {
+            match value {
+                Some(v) => {
+                    headers.insert(name.clone(), v.clone());
+                }
+                None => {
+                    headers.remove(name);
+                }
+            }
+        }
         *req.version_mut() = if http2 { http::Version::HTTP_2 } else { http::Version::HTTP_11 };
 
         if let Some(protocol) = upgrade {
             let headers = req.headers_mut();
             headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
             headers.insert(header::UPGRADE, protocol);
-            let fut = forward_upgrade(req, uri);
+            let fut = forward_upgrade(req, uri, tls);
             return tokio::time::timeout(timeout, fut).await.unwrap_or(Err(ProxyError::Timeout));
         }
 
         *req.uri_mut() = uri;
-        let client = if http2 { &self.h2_client } else { &self.client };
-        let res = match tokio::time::timeout(timeout, client.request(req)).await {
+        let sent = async {
+            match tls {
+                Some(tls) => tls.client.request(req).await,
+                None if http2 => self.h2_client.request(req).await,
+                None => self.client.request(req).await,
+            }
+        };
+        let res = match tokio::time::timeout(timeout, sent).await {
             Err(_) => return Err(ProxyError::Timeout),
             Ok(Err(e)) => return Err(ProxyError::Upstream(e)),
             Ok(Ok(res)) => res,
@@ -220,12 +253,17 @@ fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
 
 /// Sends an upgrade request on a fresh upstream connection. On `101` the
 /// client and upstream connections are joined in a background task.
-async fn forward_upgrade(mut req: Request<Body>, uri: Uri) -> Result<Response<Body>, ProxyError> {
+async fn forward_upgrade(
+    mut req: Request<Body>,
+    uri: Uri,
+    tls: Option<&TlsUpstream>,
+) -> Result<Response<Body>, ProxyError> {
     let authority = uri.authority().cloned().ok_or_else(|| {
         ProxyError::Connect(std::io::Error::other("upstream URI has no authority"))
     })?;
     let host = authority.host().trim_start_matches('[').trim_end_matches(']').to_owned();
-    let port = authority.port_u16().unwrap_or(80);
+    let https = uri.scheme_str() == Some("https");
+    let port = authority.port_u16().unwrap_or(if https { 443 } else { 80 });
     // A direct connection sends the request line as given: use origin-form.
     let origin_form = uri.path_and_query().map_or("/", |pq| pq.as_str());
     *req.uri_mut() = origin_form
@@ -235,14 +273,23 @@ async fn forward_upgrade(mut req: Request<Body>, uri: Uri) -> Result<Response<Bo
     let client_upgrade = hyper::upgrade::on(&mut req);
     let stream = TcpStream::connect((host.as_str(), port)).await.map_err(ProxyError::Connect)?;
     let _ = stream.set_nodelay(true);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(ProxyError::Http)?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.with_upgrades().await {
-            tracing::debug!(error = %e, "upstream upgrade connection error");
+    let mut sender = match (https, tls) {
+        (true, Some(tls)) => {
+            let name = ServerName::try_from(host.clone())
+                .map_err(|e| ProxyError::Connect(std::io::Error::other(e)))?;
+            let stream = TlsConnector::from(tls.config.clone())
+                .connect(name, stream)
+                .await
+                .map_err(ProxyError::Connect)?;
+            upgrade_sender(stream).await?
         }
-    });
+        (true, None) => {
+            return Err(ProxyError::Connect(std::io::Error::other(
+                "https upstream without TLS settings",
+            )))
+        }
+        (false, _) => upgrade_sender(stream).await?,
+    };
 
     let mut res = sender.send_request(req).await.map_err(ProxyError::Http)?;
     if res.status() != StatusCode::SWITCHING_PROTOCOLS {
@@ -281,6 +328,25 @@ async fn forward_upgrade(mut req: Request<Body>, uri: Uri) -> Result<Response<Bo
         }
     });
     Ok(Response::from_parts(parts, body::empty()))
+}
+
+/// HTTP/1.1 handshake on a dedicated upstream connection that may be
+/// upgraded.
+async fn upgrade_sender<S>(
+    stream: S,
+) -> Result<hyper::client::conn::http1::SendRequest<Body>, ProxyError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(ProxyError::Http)?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.with_upgrades().await {
+            tracing::debug!(error = %e, "upstream upgrade connection error");
+        }
+    });
+    Ok(sender)
 }
 
 /// Joins the upstream base (`http://host:port/base`) with the request path

@@ -13,6 +13,7 @@ pub mod server;
 pub mod static_files;
 pub mod stream;
 pub mod upstream;
+pub mod upstream_tls;
 
 pub use server::Server;
 

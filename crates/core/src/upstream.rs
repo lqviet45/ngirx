@@ -17,11 +17,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::{Request, Uri};
 use http_body_util::Empty;
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use ngirx_config::{Balance, HealthCheckConfig, ProxyAction};
 use tokio_util::sync::CancellationToken;
+
+use crate::upstream_tls::TlsUpstream;
 
 /// One upstream server of a pool.
 #[derive(Debug)]
@@ -219,13 +222,24 @@ fn hash_ip(ip: IpAddr) -> usize {
 pub fn spawn_health_checks(
     pool: Arc<UpstreamPool>,
     hc: HealthCheckConfig,
+    tls: Option<TlsUpstream>,
     stop: CancellationToken,
 ) {
-    let mut connector = HttpConnector::new();
-    connector.set_connect_timeout(Some(hc.timeout()));
-    connector.set_nodelay(true);
-    let client: Client<HttpConnector, Empty<Bytes>> =
-        Client::builder(TokioExecutor::new()).pool_max_idle_per_host(1).build(connector);
+    let client = match tls {
+        Some(tls) => CheckClient::Tls(
+            Client::builder(TokioExecutor::new())
+                .pool_max_idle_per_host(1)
+                .build(tls.connector(hc.timeout())),
+        ),
+        None => {
+            let mut connector = HttpConnector::new();
+            connector.set_connect_timeout(Some(hc.timeout()));
+            connector.set_nodelay(true);
+            CheckClient::Plain(
+                Client::builder(TokioExecutor::new()).pool_max_idle_per_host(1).build(connector),
+            )
+        }
+    };
     for index in 0..pool.targets.len() {
         let pool = pool.clone();
         let hc = hc.clone();
@@ -266,18 +280,27 @@ pub fn spawn_health_checks(
     }
 }
 
-async fn check_once(
-    client: &Client<HttpConnector, Empty<Bytes>>,
-    url: &Uri,
-    timeout: Duration,
-) -> bool {
+/// Health check client: plain HTTP, or HTTPS with the route's TLS settings.
+#[derive(Clone)]
+enum CheckClient {
+    Plain(Client<HttpConnector, Empty<Bytes>>),
+    Tls(Client<HttpsConnector<HttpConnector>, Empty<Bytes>>),
+}
+
+async fn check_once(client: &CheckClient, url: &Uri, timeout: Duration) -> bool {
     let Ok(req) = Request::get(url.clone())
         .header(http::header::USER_AGENT, crate::SERVER_HEADER)
         .body(Empty::new())
     else {
         return false;
     };
-    match tokio::time::timeout(timeout, client.request(req)).await {
+    let fut = async {
+        match client {
+            CheckClient::Plain(c) => c.request(req).await,
+            CheckClient::Tls(c) => c.request(req).await,
+        }
+    };
+    match tokio::time::timeout(timeout, fut).await {
         Ok(Ok(res)) => {
             let s = res.status();
             s.is_success() || s.is_redirection()
@@ -300,6 +323,7 @@ mod tests {
             fail_timeout: Duration::from_secs(60),
             health_check: None,
             http2: false,
+            tls: None,
         })
     }
 
