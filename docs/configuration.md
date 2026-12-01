@@ -295,7 +295,9 @@ index = "index.html"
 Proxy routes pass HTTP/1.1 `Upgrade` requests (WebSocket, or anything else
 using `Connection: upgrade`) to the upstream on a dedicated connection.
 After the upstream answers `101 Switching Protocols`, bytes are copied both
-ways until either side closes. Nothing to configure:
+ways until either side closes. An upgrade to `h2c` is never passed on (it
+would let clients reach any upstream path past routing and access rules);
+such requests are forwarded as plain requests. Nothing to configure:
 
 ```toml
 [[route]]

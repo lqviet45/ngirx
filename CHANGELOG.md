@@ -34,6 +34,14 @@ change the config format; such changes are called out below.
   trailers passed through; `[server] h2c = true` accepts cleartext HTTP/2
   next to HTTP/1.1.
 
+### Security
+
+- `Upgrade: h2c` requests are no longer passed to upstreams (they are
+  forwarded as plain requests without `Upgrade` / `HTTP2-Settings`). An
+  upstream that accepted the upgrade let a client send HTTP/2 requests for
+  any path past routing, `basic_auth`, `access` and rate limits
+  ("h2c smuggling").
+
 ## [0.3.0]
 
 First public release.

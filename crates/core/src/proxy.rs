@@ -29,7 +29,7 @@ pub struct Peer {
 
 /// Headers that apply to a single connection and must not be forwarded
 /// (RFC 9110 section 7.6.1).
-const HOP_BY_HOP: [HeaderName; 7] = [
+const HOP_BY_HOP: [HeaderName; 8] = [
     header::CONNECTION,
     HeaderName::from_static("keep-alive"),
     HeaderName::from_static("proxy-connection"),
@@ -37,6 +37,7 @@ const HOP_BY_HOP: [HeaderName; 7] = [
     header::TRAILER,
     header::TRANSFER_ENCODING,
     header::UPGRADE,
+    HeaderName::from_static("http2-settings"),
 ];
 
 static X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -200,11 +201,18 @@ impl Proxy {
 
 /// The `Upgrade` value when the request asks for a protocol upgrade
 /// (`Connection: upgrade` plus an `Upgrade` header).
+///
+/// An upgrade to `h2c` is never passed on: once an upstream switched, the
+/// client could send HTTP/2 requests for any path straight to it, past
+/// routing, `basic_auth`, `access` and rate limits ("h2c smuggling"). Such
+/// a request is forwarded as a plain request without its upgrade headers.
 fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
-    let wants = headers.get_all(header::CONNECTION).iter().any(|v| {
-        v.to_str().is_ok_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")))
-    });
-    if !wants {
+    let has_token = |name: header::HeaderName, token: &str| {
+        headers.get_all(name).iter().any(|v| {
+            v.to_str().map_or(true, |v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+        })
+    };
+    if !has_token(header::CONNECTION, "upgrade") || has_token(header::UPGRADE, "h2c") {
         return None;
     }
     headers.get(header::UPGRADE).cloned()
@@ -348,6 +356,24 @@ mod tests {
         strip_hop_by_hop(&mut h);
         assert_eq!(h.len(), 1);
         assert!(h.contains_key("x-keep"));
+    }
+
+    #[test]
+    fn never_upgrades_to_h2c() {
+        let h = |conn: &str, up: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONNECTION, HeaderValue::from_str(conn).unwrap());
+            h.insert(header::UPGRADE, HeaderValue::from_str(up).unwrap());
+            upgrade_protocol(&h)
+        };
+        assert_eq!(h("Upgrade", "websocket").unwrap(), "websocket");
+        assert_eq!(h("keep-alive", "websocket"), None);
+        assert_eq!(h("Upgrade, HTTP2-Settings", "h2c"), None);
+        assert_eq!(h("upgrade", "foo, H2C"), None);
+        let mut hs = HeaderMap::new();
+        hs.insert("http2-settings", HeaderValue::from_static("AAMAAABkAAQAoAAAAAIAAAAA"));
+        strip_hop_by_hop(&mut hs);
+        assert!(hs.is_empty());
     }
 
     #[test]

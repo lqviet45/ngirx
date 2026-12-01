@@ -66,7 +66,8 @@ async fn start_echo_upstream() -> SocketAddr {
                 let svc = service_fn(|mut req: Request<Incoming>| async move {
                     let proto = req.headers().get("upgrade").cloned();
                     let Some(proto) = proto else {
-                        let text = format!("plain {}", req.uri());
+                        let settings = req.headers().contains_key("http2-settings");
+                        let text = format!("plain {} settings={settings}", req.uri());
                         return Ok::<_, Infallible>(Response::new(
                             http_body_util::Full::new(Bytes::from(text)).boxed(),
                         ));
@@ -160,7 +161,30 @@ async fn proxies_websocket_upgrade() {
 
     // A normal request on the same route still works.
     let res = get(s.addr, "/ws/x", &[]).await;
-    assert_eq!(res.body().as_ref(), b"plain /base/ws/x");
+    assert_eq!(res.body().as_ref(), b"plain /base/ws/x settings=false");
+
+    // h2c upgrades are never forwarded (h2c smuggling): the upstream would
+    // switch, but it only sees a plain request.
+    let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    stream
+        .write_all(
+            b"GET /ws/pub HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade, HTTP2-Settings\r\n\
+              Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAoAAAAAIAAAAA\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let head = read_head(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_owned))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).await.unwrap();
+    assert_eq!(body, b"plain /base/ws/pub settings=false");
 }
 
 #[tokio::test]
