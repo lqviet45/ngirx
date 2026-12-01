@@ -3,8 +3,10 @@
 //! A small, bounded cache in the spirit of nginx's `proxy_cache`, kept in
 //! RAM so there is nothing to clean up on disk:
 //!
-//! - Only `GET` / `HEAD` requests without `Authorization` are looked up
-//!   (`HEAD` is answered from a cached `GET`).
+//! - Only `GET` / `HEAD` requests without `Authorization` (and, unless
+//!   `cache_with_cookies` is set, without `Cookie`) are looked up (`HEAD`
+//!   is answered from a cached `GET`). The key includes the scheme, host,
+//!   path and query.
 //! - Only responses with status 200, 301, 308, 404 or 410, no `Set-Cookie`,
 //!   no `Cache-Control: private / no-store / no-cache`, and no `Vary` other
 //!   than `Accept-Encoding` are stored.
@@ -15,7 +17,7 @@
 //! - When the total size would exceed `max_size_mb`, the oldest entries are
 //!   dropped first. The cache starts empty on every reload.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -29,6 +31,10 @@ use ngirx_config::CacheConfig;
 
 use crate::body::{self, Body, BoxError};
 
+/// Upper bound on remembered `Vary: Accept-Encoding` URLs; the set is
+/// cleared when it is reached (entries then miss once and are relearned).
+const MAX_VARIES: usize = 4096;
+
 /// Response header telling whether the cache answered.
 pub const CACHE_STATUS: HeaderName = HeaderName::from_static("x-cache-status");
 
@@ -36,6 +42,7 @@ pub const CACHE_STATUS: HeaderName = HeaderName::from_static("x-cache-status");
 /// `Accept-Encoding` when the upstream varies on it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct EntryKey {
+    scheme: &'static str,
     host: String,
     target: String,
     encoding: Option<HeaderValue>,
@@ -63,9 +70,9 @@ struct Entry {
 
 #[derive(Debug, Default)]
 struct Inner {
-    /// Per (host, target): the varying Accept-Encoding, if the upstream
-    /// said `Vary: Accept-Encoding`.
-    varies: HashMap<(String, String), bool>,
+    /// URLs (scheme, host, target) whose upstream said `Vary:
+    /// Accept-Encoding`. Bounded by [`MAX_VARIES`].
+    varies: HashSet<(&'static str, String, String)>,
     entries: HashMap<EntryKey, Entry>,
     /// Insertion order, for eviction.
     order: VecDeque<(EntryKey, u64)>,
@@ -96,6 +103,7 @@ pub struct Cache {
     ttl: Duration,
     max_size: usize,
     max_entry: usize,
+    with_cookies: bool,
     inner: Mutex<Inner>,
 }
 
@@ -106,6 +114,7 @@ impl Cache {
             max_size: usize::try_from(cfg.max_size_mb.saturating_mul(1024 * 1024))
                 .unwrap_or(usize::MAX),
             max_entry: usize::try_from(cfg.max_entry_kb.saturating_mul(1024)).unwrap_or(usize::MAX),
+            with_cookies: cfg.cache_with_cookies,
             inner: Mutex::default(),
         }
     }
@@ -116,7 +125,13 @@ impl Cache {
 
     /// The key for a request, or `None` when the request must bypass the
     /// cache. `target` is the path and query sent upstream.
-    pub fn key<B>(&self, req: &Request<B>, host: &str, target: &str) -> Option<Key> {
+    pub fn key<B>(
+        &self,
+        req: &Request<B>,
+        scheme: &'static str,
+        host: &str,
+        target: &str,
+    ) -> Option<Key> {
         if !matches!(*req.method(), Method::GET | Method::HEAD) {
             return None;
         }
@@ -127,16 +142,20 @@ impl Cache {
         {
             return None;
         }
+        if !self.with_cookies && h.contains_key(header::COOKIE) {
+            return None;
+        }
         if cache_control(h).any(|d| d == "no-cache" || d == "no-store") {
             return None;
         }
-        let pair = (host.to_owned(), target.to_owned());
-        let varies = self.lock().varies.get(&pair).copied().unwrap_or(false);
+        let id = (scheme, host.to_owned(), target.to_owned());
+        let varies = self.lock().varies.contains(&id);
         let accept_encoding = h.get(header::ACCEPT_ENCODING).cloned();
         Some(Key {
             key: EntryKey {
-                host: pair.0,
-                target: pair.1,
+                scheme,
+                host: id.1,
+                target: id.2,
                 encoding: if varies { accept_encoding.clone() } else { None },
             },
             accept_encoding,
@@ -191,7 +210,12 @@ impl Cache {
         }
         let Key { mut key, accept_encoding } = key;
         if varies == Some(true) {
-            self.lock().varies.insert((key.host.clone(), key.target.clone()), true);
+            let mut inner = self.lock();
+            if inner.varies.len() >= MAX_VARIES {
+                inner.varies.clear();
+            }
+            inner.varies.insert((key.scheme, key.host.clone(), key.target.clone()));
+            drop(inner);
             key.encoding = accept_encoding;
         } else {
             key.encoding = None;
@@ -379,7 +403,12 @@ mod tests {
     use http_body_util::BodyExt;
 
     fn cache(max_size_mb: u64, max_entry_kb: u64) -> Arc<Cache> {
-        Arc::new(Cache::new(&CacheConfig { ttl_secs: 60, max_size_mb, max_entry_kb }))
+        Arc::new(Cache::new(&CacheConfig {
+            ttl_secs: 60,
+            max_size_mb,
+            max_entry_kb,
+            cache_with_cookies: false,
+        }))
     }
 
     fn get(path: &str) -> Request<()> {
@@ -403,7 +432,7 @@ mod tests {
     #[tokio::test]
     async fn stores_and_serves() {
         let c = cache(1, 64);
-        let key = c.key(&get("/a"), "h", "/a").unwrap();
+        let key = c.key(&get("/a"), "http", "h", "/a").unwrap();
         assert!(c.get(&key, &Method::GET).is_none());
         assert_eq!(pass(&c, key.clone(), ok("hello", &[])).await, "hello");
         let hit = c.get(&key, &Method::GET).unwrap();
@@ -425,26 +454,47 @@ mod tests {
             &[("cache-control", "no-store")],
             &[("vary", "Cookie")],
         ] {
-            let key = c.key(&get("/x"), "h", "/x").unwrap();
+            let key = c.key(&get("/x"), "http", "h", "/x").unwrap();
             pass(&c, key.clone(), ok("x", headers)).await;
             assert!(c.get(&key, &Method::GET).is_none(), "{headers:?}");
         }
         let mut res = ok("x", &[]);
         *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-        let key = c.key(&get("/e"), "h", "/e").unwrap();
+        let key = c.key(&get("/e"), "http", "h", "/e").unwrap();
         pass(&c, key.clone(), res).await;
         assert!(c.get(&key, &Method::GET).is_none());
+    }
+
+    #[tokio::test]
+    async fn scheme_is_part_of_the_key() {
+        let c = cache(1, 64);
+        let key = c.key(&get("/s"), "http", "h", "/s").unwrap();
+        pass(&c, key, ok("http only", &[])).await;
+        let https = c.key(&get("/s"), "https", "h", "/s").unwrap();
+        assert!(c.get(&https, &Method::GET).is_none());
+    }
+
+    #[tokio::test]
+    async fn cookies_can_be_allowed() {
+        let c = Arc::new(Cache::new(&CacheConfig {
+            ttl_secs: 60,
+            max_size_mb: 1,
+            max_entry_kb: 64,
+            cache_with_cookies: true,
+        }));
+        let req = Request::get("/a").header("cookie", "s=1").body(()).unwrap();
+        assert!(c.key(&req, "http", "h", "/a").is_some());
     }
 
     #[tokio::test]
     async fn varies_on_accept_encoding() {
         let c = cache(1, 64);
         let gz = Request::get("/v").header("accept-encoding", "gzip").body(()).unwrap();
-        let key = c.key(&gz, "h", "/v").unwrap();
+        let key = c.key(&gz, "http", "h", "/v").unwrap();
         pass(&c, key, ok("gz", &[("vary", "Accept-Encoding")])).await;
-        let key = c.key(&gz, "h", "/v").unwrap();
+        let key = c.key(&gz, "http", "h", "/v").unwrap();
         assert!(c.get(&key, &Method::GET).is_some());
-        let plain = c.key(&get("/v"), "h", "/v").unwrap();
+        let plain = c.key(&get("/v"), "http", "h", "/v").unwrap();
         assert!(c.get(&plain, &Method::GET).is_none());
     }
 
@@ -452,14 +502,16 @@ mod tests {
     async fn bypasses_and_limits() {
         let c = cache(1, 1);
         let auth = Request::get("/a").header("authorization", "Basic x").body(()).unwrap();
-        assert!(c.key(&auth, "h", "/a").is_none());
+        assert!(c.key(&auth, "http", "h", "/a").is_none());
         let post = Request::post("/a").body(()).unwrap();
-        assert!(c.key(&post, "h", "/a").is_none());
+        assert!(c.key(&post, "http", "h", "/a").is_none());
+        let cookie = Request::get("/a").header("cookie", "s=1").body(()).unwrap();
+        assert!(c.key(&cookie, "http", "h", "/a").is_none());
         let nocache = Request::get("/a").header("cache-control", "no-cache").body(()).unwrap();
-        assert!(c.key(&nocache, "h", "/a").is_none());
+        assert!(c.key(&nocache, "http", "h", "/a").is_none());
 
         // Bigger than max_entry_kb: passed through, not stored.
-        let key = c.key(&get("/big"), "h", "/big").unwrap();
+        let key = c.key(&get("/big"), "http", "h", "/big").unwrap();
         let big = "x".repeat(2000);
         assert_eq!(pass(&c, key.clone(), ok(&big, &[])).await.len(), 2000);
         assert!(c.get(&key, &Method::GET).is_none());
@@ -471,21 +523,25 @@ mod tests {
         let chunk = "x".repeat(300 * 1024);
         for i in 0..5 {
             let path = format!("/{i}");
-            let key = c.key(&get(&path), "h", &path).unwrap();
+            let key = c.key(&get(&path), "http", "h", &path).unwrap();
             pass(&c, key, ok(&chunk, &[])).await;
         }
         let (entries, size) = c.usage();
         assert_eq!(entries, 3);
         assert!(size <= 1024 * 1024);
-        assert!(c.get(&c.key(&get("/0"), "h", "/0").unwrap(), &Method::GET).is_none());
-        assert!(c.get(&c.key(&get("/4"), "h", "/4").unwrap(), &Method::GET).is_some());
+        assert!(c.get(&c.key(&get("/0"), "http", "h", "/0").unwrap(), &Method::GET).is_none());
+        assert!(c.get(&c.key(&get("/4"), "http", "h", "/4").unwrap(), &Method::GET).is_some());
     }
 
     #[tokio::test]
     async fn expires() {
-        let c =
-            Arc::new(Cache::new(&CacheConfig { ttl_secs: 60, max_size_mb: 1, max_entry_kb: 64 }));
-        let key = c.key(&get("/t"), "h", "/t").unwrap();
+        let c = Arc::new(Cache::new(&CacheConfig {
+            ttl_secs: 60,
+            max_size_mb: 1,
+            max_entry_kb: 64,
+            cache_with_cookies: false,
+        }));
+        let key = c.key(&get("/t"), "http", "h", "/t").unwrap();
         pass(&c, key.clone(), ok("t", &[("cache-control", "max-age=1")])).await;
         assert!(c.get(&key, &Method::GET).is_some());
         tokio::time::sleep(Duration::from_millis(1100)).await;

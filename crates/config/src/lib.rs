@@ -654,6 +654,11 @@ pub struct CacheConfig {
     /// Default 1024.
     #[serde(default = "default_cache_entry")]
     pub max_entry_kb: u64,
+    /// Also cache requests that carry a `Cookie` header. Default `false`:
+    /// apps often personalize pages from a session cookie without marking
+    /// the response private, and caching those would leak them to others.
+    #[serde(default)]
+    pub cache_with_cookies: bool,
 }
 
 fn default_cache_ttl() -> u64 {

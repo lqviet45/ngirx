@@ -779,7 +779,7 @@ async fn handle(
                             Some(q) => format!("{rewritten}?{q}"),
                             None => rewritten.clone(),
                         };
-                        cache.key(&req, &host, &target)
+                        cache.key(&req, scheme.as_str(), &host, &target)
                     });
                     if let (Some(cache), Some(key)) = (&route.cache, &cache_key) {
                         if let Some(hit) = cache.get(key, &method) {

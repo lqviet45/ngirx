@@ -447,13 +447,14 @@ max_entry_kb = 1024  # bigger responses are not stored
 | `ttl_secs` | `60` | Freshness when the upstream sends no `Cache-Control: s-maxage` / `max-age`. |
 | `max_size_mb` | `16` | Memory cap for this route's entries; the oldest are dropped first. |
 | `max_entry_kb` | `1024` | Responses larger than this pass through without being stored. |
+| `cache_with_cookies` | `false` | Also cache requests that carry `Cookie`. Only enable it if the app marks personalized responses `Cache-Control: private`. |
 
 What is cached:
 
 - `GET` and `HEAD` requests (a `HEAD` is answered from a cached `GET`),
-  keyed by host, path and query **after** rewrites. Requests with
-  `Authorization`, `Range`, `Upgrade` or `Cache-Control: no-cache /
-  no-store` bypass the cache.
+  keyed by scheme, host, path and query **after** rewrites. Requests with
+  `Authorization`, `Cookie` (unless `cache_with_cookies = true`), `Range`,
+  `Upgrade` or `Cache-Control: no-cache / no-store` bypass the cache.
 - Responses with status 200, 301, 308, 404 or 410 and no `Set-Cookie`.
   `Cache-Control: private`, `no-store`, `no-cache` or `max-age=0` are not
   stored. `Vary: Accept-Encoding` is handled (one entry per encoding);
@@ -471,10 +472,10 @@ Behavior:
   no purge API yet: reload to clear it.
 - Concurrent misses for the same URL all go to the upstream (no request
   collapsing), and stale entries are not served when the upstream is down.
-- Logged-in pages: make sure the app sends `Cache-Control: private` (or a
-  `Set-Cookie`) on personalized responses, otherwise one user's page could
-  be served to another. Requests with cookies are **not** bypassed
-  automatically, like nginx.
+- Unlike nginx, requests with cookies bypass the cache by default, so a
+  page personalized from a session cookie is never served to someone
+  else. With `cache_with_cookies = true`, make sure the app sends
+  `Cache-Control: private` (or `Set-Cookie`) on personalized responses.
 
 ## `[compression]`
 
