@@ -18,6 +18,9 @@ change the config format; such changes are called out below.
   `redirect_code`.
 - `[tls] redirect_http = true` sends all plain HTTP requests to HTTPS
   (ACME challenges excepted).
+- `[route.basic_auth]`: HTTP Basic authentication from a bcrypt htpasswd
+  file and/or inline users, `ngirx_auth_failed_total` metric, and
+  `ngirx hash-password` to create hashes.
 
 ## [0.3.0]
 

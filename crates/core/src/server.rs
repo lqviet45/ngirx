@@ -726,6 +726,19 @@ async fn handle(
                 }
             }
             let rewritten = rewritten.unwrap_or_else(|| route.rewrite_path(&path).into_owned());
+            // Like nginx, rewrites and redirects run before access checks.
+            if let (Some(auth), false) =
+                (&route.auth, matches!(route.action, RouteAction::Redirect { .. }))
+            {
+                if auth.check(req.headers()).await.is_none() {
+                    if let Some(m) = &route.metrics {
+                        m.auth_failed();
+                    }
+                    let mut res = body::status_response(StatusCode::UNAUTHORIZED);
+                    res.headers_mut().insert(header::WWW_AUTHENTICATE, auth.challenge());
+                    break 'route res;
+                }
+            }
             match &route.action {
                 RouteAction::Redirect { to, code } => redirect_response(
                     &ngirx_config::rewrite::safe_location(to.expand(&vars, &[])),

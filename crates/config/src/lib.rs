@@ -543,6 +543,9 @@ pub struct RouteConfig {
     /// Per-client request rate limit for this route.
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,
+    /// HTTP Basic authentication for this route.
+    #[serde(default)]
+    pub basic_auth: Option<BasicAuthConfig>,
     /// Directory to serve static files from.
     #[serde(default)]
     pub root: Option<PathBuf>,
@@ -622,6 +625,86 @@ impl RateLimitConfig {
         }
         if self.max_clients == 0 {
             return Err("rate_limit.max_clients must be greater than 0".into());
+        }
+        Ok(())
+    }
+}
+
+/// `[route.basic_auth]`: HTTP Basic authentication with bcrypt hashes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BasicAuthConfig {
+    /// Shown by browsers in the login prompt. Default `Restricted`.
+    #[serde(default = "default_realm")]
+    pub realm: String,
+    /// An htpasswd file with `user:bcrypt-hash` lines (`htpasswd -B`, or
+    /// `ngirx hash-password`). Re-read on reload.
+    #[serde(default)]
+    pub htpasswd: Option<PathBuf>,
+    /// Inline `user:bcrypt-hash` entries, in addition to `htpasswd`.
+    #[serde(default)]
+    pub users: Vec<String>,
+}
+
+fn default_realm() -> String {
+    "Restricted".to_owned()
+}
+
+impl BasicAuthConfig {
+    /// Reads `htpasswd` (if set) and `users` into `(user, hash)` pairs.
+    /// Only bcrypt hashes (`$2a$`, `$2b$`, `$2y$`) are accepted.
+    pub fn entries(&self) -> Result<Vec<(String, String)>, String> {
+        let mut lines: Vec<(String, String)> = Vec::new();
+        if let Some(path) = &self.htpasswd {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("basic_auth.htpasswd {}: {e}", path.display()))?;
+            for (n, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if !line.is_empty() && !line.starts_with('#') {
+                    lines.push((format!("{}:{}", path.display(), n + 1), line.to_owned()));
+                }
+            }
+        }
+        for (i, line) in self.users.iter().enumerate() {
+            lines.push((format!("basic_auth.users[{i}]"), line.trim().to_owned()));
+        }
+        let mut out: Vec<(String, String)> = Vec::with_capacity(lines.len());
+        for (at, line) in lines {
+            let Some((user, hash)) = line.split_once(':') else {
+                return Err(format!("{at}: expected `user:hash`"));
+            };
+            if user.is_empty() {
+                return Err(format!("{at}: empty user name"));
+            }
+            let bcrypt = ["$2a$", "$2b$", "$2y$"].iter().any(|p| hash.starts_with(p));
+            if !bcrypt || hash.len() != 60 {
+                return Err(format!(
+                    "{at}: the hash for {user:?} is not bcrypt (create one with `htpasswd -nB {user}` \
+                     or `ngirx hash-password`)"
+                ));
+            }
+            if out.iter().any(|(u, _)| u == user) {
+                return Err(format!("{at}: user {user:?} is listed twice"));
+            }
+            out.push((user.to_owned(), hash.to_owned()));
+        }
+        if out.is_empty() {
+            return Err("basic_auth: no users (set `htpasswd` or `users`)".into());
+        }
+        Ok(out)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.realm.is_empty()
+            || self.realm.chars().any(|c| c == '"' || c == '\\' || c.is_control())
+        {
+            return Err(format!(
+                "basic_auth.realm {:?} must be non-empty, without quotes, backslashes or control characters",
+                self.realm
+            ));
+        }
+        if self.htpasswd.is_none() && self.users.is_empty() {
+            return Err("basic_auth: set `htpasswd` or `users`".into());
         }
         Ok(())
     }
@@ -783,6 +866,9 @@ impl RouteConfig {
             rl.validate().map_err(err)?;
         }
         self.rewrite_rules().map_err(err)?;
+        if let Some(auth) = &self.basic_auth {
+            auth.validate().map_err(err)?;
+        }
 
         if let Some(to) = &self.redirect {
             let others = self.proxy.is_some()
@@ -904,7 +990,8 @@ impl Config {
         let text = read(path)?;
         let mut config: Config = toml::from_str(&text)?;
         let base = path.parent().unwrap_or(Path::new("."));
-        let mut loaded = Loaded { files: vec![canonical(path)], depth: 0 };
+        let root = canonical(path);
+        let mut loaded = Loaded { root: Some(root.clone()), files: vec![root], depth: 0 };
         config.load_includes(base, &config.include.clone(), &mut loaded)?;
         config.validate()?;
         Ok(config)
@@ -915,7 +1002,7 @@ impl Config {
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
         let mut config: Config = toml::from_str(text)?;
         // The string has no path, so only the included files are tracked.
-        let mut loaded = Loaded { files: Vec::new(), depth: 0 };
+        let mut loaded = Loaded { root: None, files: Vec::new(), depth: 0 };
         config.load_includes(Path::new("."), &config.include.clone(), &mut loaded)?;
         config.validate()?;
         Ok(config)
@@ -932,8 +1019,14 @@ impl Config {
         loaded: &mut Loaded,
     ) -> Result<(), ConfigError> {
         for pattern in patterns {
+            let is_glob = pattern.contains(['*', '?']);
             for file in expand_include(base, pattern)? {
                 let key = canonical(&file);
+                // `include = ["*.toml"]` next to the main file matches the
+                // main file itself; skip it instead of failing.
+                if is_glob && loaded.root.as_ref() == Some(&key) {
+                    continue;
+                }
                 if loaded.files.contains(&key) {
                     return Err(ConfigError::Invalid(format!(
                         "{} is included more than once (or includes itself)",
@@ -1012,6 +1105,8 @@ const MAX_INCLUDE_DEPTH: usize = 8;
 
 /// Files read so far (canonical paths) and the current include depth.
 struct Loaded {
+    /// The main config file, when loaded from a file.
+    root: Option<PathBuf>,
     files: Vec<PathBuf>,
     depth: usize,
 }
@@ -1461,8 +1556,9 @@ mod tests {
 
         // So is the same file reached twice through overlapping patterns.
         std::fs::write(&site, "[[route]]\npath = \"/s\"\nroot = \".\"\n").unwrap();
+        // A glob matching the main file skips it.
         std::fs::write(&main, "include = [\"*.toml\"]\n[[route]]\nroot = \".\"\n").unwrap();
-        assert!(Config::from_file(&main).unwrap_err().to_string().contains("more than once"));
+        assert_eq!(Config::from_file(&main).unwrap().routes.len(), 2);
         std::fs::write(&main, "include = [\"s*.toml\", \"site.toml\"]\n[[route]]\nroot = \".\"\n")
             .unwrap();
         let e = Config::from_file(&main).unwrap_err().to_string();

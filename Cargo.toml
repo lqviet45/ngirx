@@ -20,6 +20,8 @@ ngirx-tls = { path = "crates/tls", version = "0.3.0" }
 
 anyhow = "1"
 arc-swap = "1"
+base64 = "0.22"
+bcrypt = { version = "0.19", default-features = false, features = ["std"] }
 async-compression = { version = "0.4", default-features = false, features = ["tokio", "gzip", "brotli"] }
 bytes = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -42,6 +44,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 tempfile = "3"
+ring = "0.17"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 serde_json = "1"

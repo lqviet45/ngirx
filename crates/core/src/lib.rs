@@ -1,6 +1,7 @@
 //! The NgirX request pipeline: routing, reverse proxying, static files and
 //! access logging, on top of `tokio` and `hyper`.
 
+pub mod auth;
 pub mod body;
 pub mod compress;
 pub mod metrics;

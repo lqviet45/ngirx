@@ -21,6 +21,7 @@ A complete, commented example is in
   - [Static routes](#static-routes)
   - [WebSocket](#websocket)
   - [Rewrites and redirects](#rewrites-and-redirects)
+  - [Basic authentication](#basic-authentication)
 - [`[compression]`](#compression)
 - [`[metrics]`](#metrics)
 - [`[tls]`](#tls)
@@ -68,7 +69,7 @@ proxy = "http://127.0.0.1:2368"
 - Included files may contain only `[[route]]` tables and their own
   `include` (nested up to 8 levels). Each file may be included once:
   overlapping patterns, two files including the same one, or a cycle are
-  errors.
+  errors. A wildcard that matches the main config file itself skips it.
   Global sections such as `[server]` or `[tls]` stay in the main file.
 - Routes from included files come after the main file's routes, but order
   does not affect matching (see [Route matching](#route-matching)).
@@ -128,6 +129,7 @@ Each `[[route]]` table is one route. A route either **proxies** (`proxy` or
 | `path` | all | `"/"` | Path prefix, matched on whole segments. |
 | `strip_prefix` | all | `false` | Remove `path` from the request path before forwarding or looking up the file. |
 | `rate_limit` | all | none | Per-client limit, see [Rate limiting](#rate-limiting). |
+| `basic_auth` | all | none | Username / password, see [Basic authentication](#basic-authentication). |
 | `proxy` | proxy | | One upstream base URL, `http://host:port[/base/path]`. |
 | `upstreams` | proxy | | Several upstream base URLs, instead of `proxy`. |
 | `balance` | proxy | `"round_robin"` | `round_robin`, `least_conn` or `ip_hash`. |
@@ -348,6 +350,47 @@ redirect = 301
 - The regex syntax is that of the Rust
   [`regex-lite`](https://docs.rs/regex-lite) crate: like Perl/PCRE
   without look-around and backreferences; `\d`, `\w` and `\s` are ASCII only.
+
+### Basic authentication
+
+`[route.basic_auth]` asks for a username and password (HTTP Basic auth,
+like nginx's `auth_basic`):
+
+```toml
+[[route]]
+path = "/admin"
+proxy = "http://127.0.0.1:9000"
+
+[route.basic_auth]
+realm = "Admin"                       # shown in the browser prompt
+htpasswd = "/etc/ngirx/admin.htpasswd"
+# users = ["alice:$2y$10$..."]        # inline entries, in addition to the file
+```
+
+| `[route.basic_auth]` key | Default | Description |
+|---|---|---|
+| `realm` | `"Restricted"` | Name shown in the login prompt. No quotes or backslashes. |
+| `htpasswd` | none | File with `user:hash` lines; `#` comments and blank lines are skipped. |
+| `users` | `[]` | Inline `user:hash` entries. |
+
+- Only **bcrypt** hashes are accepted. Create one with
+  `htpasswd -nB alice` (from `apache2-utils`) or
+  `echo 'the password' | ngirx hash-password` (prints the hash; prefix it
+  with `alice:`). Old MD5 (`$apr1$`), SHA-1 and crypt hashes are refused at
+  load time.
+- The file is read at startup, by `ngirx check` and on every reload: edit
+  it, then reload.
+- Wrong or missing credentials get `401` with `WWW-Authenticate`, counted in
+  `ngirx_auth_failed_total`. Combine with [`rate_limit`](#rate-limiting) to
+  slow down password guessing.
+- bcrypt checks are slow on purpose; NgirX runs them off the request
+  threads and remembers credentials that passed (as a SHA-256 digest, at
+  most 1024 per route, forgotten on reload), so logged-in clients do not
+  pay the cost on every request.
+- As with nginx, the rewrite and redirect rules of the route run before
+  the password check, and the `Authorization` header is passed on to the
+  upstream.
+- Basic auth sends the password with every request: use it over HTTPS.
 
 ## `[compression]`
 

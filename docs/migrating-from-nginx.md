@@ -17,6 +17,7 @@ everything has an equivalent; see [What is missing](#what-is-missing).
 | `include sites-enabled/*;` | `include = ["sites/*.toml"]` (routes only, see [include](configuration.md#splitting-the-config-include)) |
 | `return 301 https://$host$request_uri;` | `redirect = "https://$host$request_uri"` on a route, or `[tls] redirect_http = true` |
 | `rewrite ^/old/(.*)$ /new/$1;` | `[[route.rewrite]] match = "^/old/(.*)$"`, `to = "/new/$1"` (add `redirect = 301` for `permanent`) |
+| `auth_basic "Admin"; auth_basic_user_file f;` | `[route.basic_auth] realm = "Admin"`, `htpasswd = "f"` (bcrypt hashes only) |
 | `nginx -t` | `ngirx check` |
 | `nginx -s reload` | `systemctl reload ngirx` or `kill -HUP` |
 | `access_log` / `error_log` | stdout, `[log] format = "text"` or `"json"` |
@@ -207,5 +208,5 @@ Not supported yet (some are on the [roadmap](../README.md#roadmap)):
 - Regex locations (`location ~ ...`; use prefix routes plus `[[route.rewrite]]`), `return` with a body or non-redirect status
 - `try_files`, custom error pages, range requests, `ETag` for static files
 - Header manipulation (`add_header`, `proxy_set_header` other than `Host`)
-- Response caching (`proxy_cache`), request body size limits, basic auth
+- Response caching (`proxy_cache`), request body size limits
 - TCP/UDP proxying (`stream`), FastCGI / PHP

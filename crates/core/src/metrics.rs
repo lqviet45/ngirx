@@ -24,6 +24,7 @@ pub struct RouteMetrics {
     count: AtomicU64,
     sum_micros: AtomicU64,
     rate_limited: AtomicU64,
+    auth_failed: AtomicU64,
 }
 
 impl RouteMetrics {
@@ -42,6 +43,10 @@ impl RouteMetrics {
 
     pub fn rate_limited(&self) {
         self.rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn auth_failed(&self) {
+        self.auth_failed.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -209,6 +214,18 @@ impl Metrics {
             let v = m.rate_limited.load(Ordering::Relaxed);
             if v > 0 {
                 let _ = writeln!(w, "ngirx_rate_limited_total{{route=\"{}\"}} {v}", escape(label));
+            }
+        }
+        header(
+            w,
+            "ngirx_auth_failed_total",
+            "counter",
+            "Requests answered 401 by basic auth, by route.",
+        );
+        for (label, m) in &routes {
+            let v = m.auth_failed.load(Ordering::Relaxed);
+            if v > 0 {
+                let _ = writeln!(w, "ngirx_auth_failed_total{{route=\"{}\"}} {v}", escape(label));
             }
         }
 
