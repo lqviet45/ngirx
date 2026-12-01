@@ -20,7 +20,7 @@ they run on any distribution (glibc or musl, x86_64 or aarch64).
 | macOS Apple Silicon | `aarch64-apple-darwin` |
 
 ```sh
-VERSION=0.3.0
+VERSION=0.4.0
 TARGET=x86_64-unknown-linux-musl
 BASE=https://github.com/lqviet45/ngirx/releases/download/v$VERSION
 

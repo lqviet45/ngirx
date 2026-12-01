@@ -7,7 +7,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 NgirX puts your apps and static sites behind one port, with automatic
-HTTPS, in a single static binary of about 7 MB that idles at about 4 MB of
+HTTPS, in a single static binary of about 8 MB that idles at about 4 MB of
 memory. It is built for the common case on a small VPS, where nginx works
 but its config and footprint are more than you need.
 
@@ -35,7 +35,7 @@ host = "example.com"
 root = "/var/www/example.com"
 ```
 
-> **Status: 0.3, early.** NgirX works for small deployments and is covered
+> **Status: 0.4, early.** NgirX works for small deployments and is covered
 > by end-to-end tests, but it is young and not battle tested yet. The config
 > format may change before 1.0; changes are listed in the
 > [changelog](CHANGELOG.md).
@@ -82,7 +82,7 @@ and a config you can read in one go.
 **Prebuilt binary** (Linux x86_64 / aarch64, fully static; macOS):
 
 ```sh
-VERSION=0.3.0 TARGET=x86_64-unknown-linux-musl
+VERSION=0.4.0 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/lqviet45/ngirx/releases/download/v$VERSION/ngirx-$VERSION-$TARGET.tar.gz"
 tar xzf "ngirx-$VERSION-$TARGET.tar.gz"
 sudo install -m 0755 "ngirx-$VERSION-$TARGET/ngirx" /usr/local/bin/ngirx
@@ -127,7 +127,7 @@ Done:
 - [x] Hot reload, WebSocket, gzip / brotli *(0.2)*
 - [x] Load balancing and health checks, rate limiting *(0.3)*
 - [x] Prometheus metrics, automatic certificates via ACME HTTP-01 *(0.3)*
-- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth, IP allow / deny, response cache, TCP / UDP streams, gRPC *(unreleased)*
+- [x] `include`, rewrites and redirects, HTTP to HTTPS redirect, basic auth, IP allow / deny, response cache, TCP / UDP streams, gRPC *(0.4)*
 
 Planned, roughly in priority order:
 

@@ -110,7 +110,7 @@ Things you may need to adjust:
 ## Docker
 
 The image `ghcr.io/lqviet45/ngirx` is built for `linux/amd64` and
-`linux/arm64`. Tags: the version (`0.3.0`), the minor series (`0.3`) and
+`linux/arm64`. Tags: the version (`0.4.0`), the minor series (`0.4`) and
 `latest`.
 
 - Based on distroless `static`: the NgirX binary, CA certificates and
@@ -127,7 +127,7 @@ docker run -d --name ngirx --restart unless-stopped \
   -p 80:8080 -p 443:8443 \
   -v "$PWD/ngirx.toml:/etc/ngirx/ngirx.toml:ro" \
   -v ngirx-data:/var/lib/ngirx \
-  ghcr.io/lqviet45/ngirx:0.3
+  ghcr.io/lqviet45/ngirx:0.4
 
 docker kill -s HUP ngirx      # reload the config
 docker logs -f ngirx
