@@ -845,8 +845,8 @@ impl Config {
         let text = read(path)?;
         let mut config: Config = toml::from_str(&text)?;
         let base = path.parent().unwrap_or(Path::new("."));
-        let mut stack = vec![canonical(path)];
-        config.load_includes(base, &config.include.clone(), &mut stack)?;
+        let mut loaded = Loaded { files: vec![canonical(path)], depth: 0 };
+        config.load_includes(base, &config.include.clone(), &mut loaded)?;
         config.validate()?;
         Ok(config)
     }
@@ -855,29 +855,33 @@ impl Config {
     /// relative to the current directory.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
         let mut config: Config = toml::from_str(text)?;
-        config.load_includes(Path::new("."), &config.include.clone(), &mut Vec::new())?;
+        // The string has no path, so only the included files are tracked.
+        let mut loaded = Loaded { files: Vec::new(), depth: 0 };
+        config.load_includes(Path::new("."), &config.include.clone(), &mut loaded)?;
         config.validate()?;
         Ok(config)
     }
 
     /// Appends the routes of every file matched by `patterns` (and the
-    /// files those include), depth first, in the order listed.
+    /// files those include), depth first, in the order listed. Every file
+    /// may be loaded once; a second include of it (a cycle, overlapping
+    /// patterns, two files including the same one) is an error.
     fn load_includes(
         &mut self,
         base: &Path,
         patterns: &[String],
-        stack: &mut Vec<PathBuf>,
+        loaded: &mut Loaded,
     ) -> Result<(), ConfigError> {
         for pattern in patterns {
             for file in expand_include(base, pattern)? {
                 let key = canonical(&file);
-                if stack.contains(&key) {
+                if loaded.files.contains(&key) {
                     return Err(ConfigError::Invalid(format!(
-                        "include cycle: {} includes itself",
+                        "{} is included more than once (or includes itself)",
                         file.display()
                     )));
                 }
-                if stack.len() > MAX_INCLUDE_DEPTH {
+                if loaded.depth >= MAX_INCLUDE_DEPTH {
                     return Err(ConfigError::Invalid(format!(
                         "includes nested deeper than {MAX_INCLUDE_DEPTH} levels at {}",
                         file.display()
@@ -894,10 +898,11 @@ impl Config {
                 for (local, route) in self.routes[first..].iter_mut().enumerate() {
                     route.origin = Some((file.clone(), local));
                 }
-                stack.push(key);
+                loaded.files.push(key);
+                loaded.depth += 1;
                 let nested_base = file.parent().unwrap_or(Path::new("."));
-                self.load_includes(nested_base, &part.include, stack)?;
-                stack.pop();
+                self.load_includes(nested_base, &part.include, loaded)?;
+                loaded.depth -= 1;
             }
         }
         Ok(())
@@ -946,6 +951,12 @@ impl Config {
 /// How deep `include` may nest.
 const MAX_INCLUDE_DEPTH: usize = 8;
 
+/// Files read so far (canonical paths) and the current include depth.
+struct Loaded {
+    files: Vec<PathBuf>,
+    depth: usize,
+}
+
 /// What a file pulled in with `include` may contain.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -990,6 +1001,8 @@ fn expand_include(base: &Path, pattern: &str) -> Result<Vec<PathBuf>, ConfigErro
     for entry in entries {
         let entry = entry.map_err(|source| ConfigError::Io { path: dir.clone(), source })?;
         let file_name = entry.file_name();
+        // Names that are not UTF-8 cannot match a (UTF-8) pattern; this is
+        // documented next to the hidden-file rule.
         let Some(file_name) = file_name.to_str() else { continue };
         // Like a shell glob, `*` does not match hidden files.
         if file_name.starts_with('.') && !name.starts_with('.') {
@@ -1385,7 +1398,16 @@ mod tests {
 
         // A file including itself is a cycle.
         std::fs::write(&site, "include = [\"site.toml\"]\n").unwrap();
-        assert!(Config::from_file(&main).unwrap_err().to_string().contains("cycle"));
+        assert!(Config::from_file(&main).unwrap_err().to_string().contains("more than once"));
+
+        // So is the same file reached twice through overlapping patterns.
+        std::fs::write(&site, "[[route]]\npath = \"/s\"\nroot = \".\"\n").unwrap();
+        std::fs::write(&main, "include = [\"*.toml\"]\n[[route]]\nroot = \".\"\n").unwrap();
+        assert!(Config::from_file(&main).unwrap_err().to_string().contains("more than once"));
+        std::fs::write(&main, "include = [\"s*.toml\", \"site.toml\"]\n[[route]]\nroot = \".\"\n")
+            .unwrap();
+        let e = Config::from_file(&main).unwrap_err().to_string();
+        assert!(e.contains("site.toml is included more than once"), "{e}");
 
         // A missing literal file is an error, an empty glob is not.
         std::fs::write(&main, "include = [\"missing.toml\"]\n[[route]]\nroot = \".\"\n").unwrap();

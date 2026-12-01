@@ -60,11 +60,14 @@ proxy = "http://127.0.0.1:2368"
 
 - Paths are relative to the file that lists them. `*` and `?` are allowed in
   the file name only (`sites/*.toml`, not `*/site.toml`). Matches are read
-  in name order; hidden files (`.name`) are skipped.
+  in name order; hidden files (`.name`) and names that are not valid
+  UTF-8 are skipped.
 - A pattern that matches nothing is fine (an empty `sites/` directory). A
   path without wildcards must exist.
 - Included files may contain only `[[route]]` tables and their own
-  `include` (nested up to 8 levels; a file including itself is an error).
+  `include` (nested up to 8 levels). Each file may be included once:
+  overlapping patterns, two files including the same one, or a cycle are
+  errors.
   Global sections such as `[server]` or `[tls]` stay in the main file.
 - Routes from included files come after the main file's routes, but order
   does not affect matching (see [Route matching](#route-matching)).
