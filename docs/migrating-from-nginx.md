@@ -18,6 +18,7 @@ everything has an equivalent; see [What is missing](#what-is-missing).
 | `return 301 https://$host$request_uri;` | `redirect = "https://$host$request_uri"` on a route, or `[tls] redirect_http = true` |
 | `rewrite ^/old/(.*)$ /new/$1;` | `[[route.rewrite]] match = "^/old/(.*)$"`, `to = "/new/$1"` (add `redirect = 301` for `permanent`) |
 | `auth_basic "Admin"; auth_basic_user_file f;` | `[route.basic_auth] realm = "Admin"`, `htpasswd = "f"` (bcrypt hashes only) |
+| `allow 10.0.0.0/8; deny all;` | `access = ["allow 10.0.0.0/8", "deny all"]` |
 | `nginx -t` | `ngirx check` |
 | `nginx -s reload` | `systemctl reload ngirx` or `kill -HUP` |
 | `access_log` / `error_log` | stdout, `[log] format = "text"` or `"json"` |
