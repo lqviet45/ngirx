@@ -644,6 +644,10 @@ pub struct BasicAuthConfig {
     /// Inline `user:bcrypt-hash` entries, in addition to `htpasswd`.
     #[serde(default)]
     pub users: Vec<String>,
+    /// Pass the `Authorization` header on to upstreams. Default `false`:
+    /// the password is meant for NgirX, not the app.
+    #[serde(default)]
+    pub pass_credentials: bool,
 }
 
 fn default_realm() -> String {

@@ -372,6 +372,7 @@ htpasswd = "/etc/ngirx/admin.htpasswd"
 | `realm` | `"Restricted"` | Name shown in the login prompt. No quotes or backslashes. |
 | `htpasswd` | none | File with `user:hash` lines; `#` comments and blank lines are skipped. |
 | `users` | `[]` | Inline `user:hash` entries. |
+| `pass_credentials` | `false` | Pass the `Authorization` header on to the upstream. By default it is removed after a successful check. |
 
 - Only **bcrypt** hashes are accepted. Create one with
   `htpasswd -nB alice` (from `apache2-utils`) or
@@ -387,9 +388,13 @@ htpasswd = "/etc/ngirx/admin.htpasswd"
   threads and remembers credentials that passed (as a SHA-256 digest, at
   most 1024 per route, forgotten on reload), so logged-in clients do not
   pay the cost on every request.
+- At most one password check per CPU core runs at a time, across all
+  routes. Beyond that, requests needing a check get `503` with
+  `Retry-After: 1`, so password guessing cannot eat all the CPU. Unknown
+  user names cost the same as wrong passwords, so timing does not reveal
+  which names exist.
 - As with nginx, the rewrite and redirect rules of the route run before
-  the password check, and the `Authorization` header is passed on to the
-  upstream.
+  the password check. The user name appears as `user` in the access log.
 - Basic auth sends the password with every request: use it over HTTPS.
 
 ## `[compression]`
