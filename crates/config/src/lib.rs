@@ -46,6 +46,13 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("route #{index}: {message}")]
     Route { index: usize, message: String },
+    /// An error inside a file pulled in with `include`.
+    #[error("in {path}: {source}")]
+    Included {
+        path: PathBuf,
+        #[source]
+        source: Box<ConfigError>,
+    },
     #[error("{0}")]
     Invalid(String),
 }
@@ -54,6 +61,11 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Extra files with `[[route]]` tables, like nginx's `include`. Paths are
+    /// relative to the file that lists them; `*` and `?` are allowed in the
+    /// file name (`conf.d/*.toml`). Matches are read in name order.
+    #[serde(default)]
+    pub include: Vec<String>,
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
@@ -532,6 +544,10 @@ pub struct RouteConfig {
     /// Upstream request timeout in seconds (proxy routes only).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// The included file this route came from and its position there;
+    /// `None` for routes in the main file. Used in error messages.
+    #[serde(skip)]
+    pub origin: Option<(PathBuf, usize)>,
 }
 
 fn default_path() -> String {
@@ -696,6 +712,18 @@ fn parse_upstream(url: &str) -> Result<Uri, String> {
 pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl RouteConfig {
+    /// Points a route error at the included file the route came from, with
+    /// the route's position in that file. Other errors are returned as is.
+    pub fn locate(&self, error: ConfigError) -> ConfigError {
+        match (&self.origin, error) {
+            (Some((path, local)), ConfigError::Route { message, .. }) => ConfigError::Included {
+                path: path.clone(),
+                source: Box::new(ConfigError::Route { index: *local, message }),
+            },
+            (_, error) => error,
+        }
+    }
+
     /// Validates the route and resolves it into an action.
     pub fn action(&self, index: usize) -> Result<RouteAction, ConfigError> {
         let err = |message: String| ConfigError::Route { index, message };
@@ -810,19 +838,69 @@ impl RouteConfig {
 }
 
 impl Config {
-    /// Reads and validates a config file.
+    /// Reads and validates a config file, together with the files it
+    /// includes.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)
-            .map_err(|source| ConfigError::Io { path: path.to_owned(), source })?;
-        Self::from_toml(&text)
-    }
-
-    /// Parses and validates config from a TOML string.
-    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        let config: Config = toml::from_str(text)?;
+        let text = read(path)?;
+        let mut config: Config = toml::from_str(&text)?;
+        let base = path.parent().unwrap_or(Path::new("."));
+        let mut stack = vec![canonical(path)];
+        config.load_includes(base, &config.include.clone(), &mut stack)?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Parses and validates config from a TOML string. `include` paths are
+    /// relative to the current directory.
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        let mut config: Config = toml::from_str(text)?;
+        config.load_includes(Path::new("."), &config.include.clone(), &mut Vec::new())?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Appends the routes of every file matched by `patterns` (and the
+    /// files those include), depth first, in the order listed.
+    fn load_includes(
+        &mut self,
+        base: &Path,
+        patterns: &[String],
+        stack: &mut Vec<PathBuf>,
+    ) -> Result<(), ConfigError> {
+        for pattern in patterns {
+            for file in expand_include(base, pattern)? {
+                let key = canonical(&file);
+                if stack.contains(&key) {
+                    return Err(ConfigError::Invalid(format!(
+                        "include cycle: {} includes itself",
+                        file.display()
+                    )));
+                }
+                if stack.len() > MAX_INCLUDE_DEPTH {
+                    return Err(ConfigError::Invalid(format!(
+                        "includes nested deeper than {MAX_INCLUDE_DEPTH} levels at {}",
+                        file.display()
+                    )));
+                }
+                let wrap = |e: ConfigError| ConfigError::Included {
+                    path: file.clone(),
+                    source: Box::new(e),
+                };
+                let text = read(&file)?;
+                let part: IncludedFile = toml::from_str(&text).map_err(|e| wrap(e.into()))?;
+                let first = self.routes.len();
+                self.routes.extend(part.routes);
+                for (local, route) in self.routes[first..].iter_mut().enumerate() {
+                    route.origin = Some((file.clone(), local));
+                }
+                stack.push(key);
+                let nested_base = file.parent().unwrap_or(Path::new("."));
+                self.load_includes(nested_base, &part.include, stack)?;
+                stack.pop();
+            }
+        }
+        Ok(())
     }
 
     /// Checks every route and global setting.
@@ -838,7 +916,7 @@ impl Config {
             ));
         }
         for (i, route) in self.routes.iter().enumerate() {
-            route.action(i)?;
+            route.action(i).map_err(|e| route.locate(e))?;
         }
         if let Some(tls) = &self.tls {
             tls.validate(self.server.listen)?;
@@ -863,6 +941,93 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// How deep `include` may nest.
+const MAX_INCLUDE_DEPTH: usize = 8;
+
+/// What a file pulled in with `include` may contain.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IncludedFile {
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default, rename = "route")]
+    routes: Vec<RouteConfig>,
+}
+
+fn read(path: &Path) -> Result<String, ConfigError> {
+    std::fs::read_to_string(path)
+        .map_err(|source| ConfigError::Io { path: path.to_owned(), source })
+}
+
+/// A stable identity for cycle detection; falls back to the path as given.
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Resolves one `include` entry. Without wildcards the file must exist;
+/// with `*` / `?` in the file name, zero matches is fine (like nginx).
+fn expand_include(base: &Path, pattern: &str) -> Result<Vec<PathBuf>, ConfigError> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return Err(ConfigError::Invalid("include: empty path".into()));
+    }
+    let full = base.join(pattern);
+    let name = full.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
+    let dir = full.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    if dir.to_string_lossy().contains(['*', '?']) {
+        return Err(ConfigError::Invalid(format!(
+            "include {pattern:?}: wildcards are only allowed in the file name"
+        )));
+    }
+    if !name.contains(['*', '?']) {
+        return Ok(vec![full]);
+    }
+    let entries =
+        std::fs::read_dir(&dir).map_err(|source| ConfigError::Io { path: dir.clone(), source })?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| ConfigError::Io { path: dir.clone(), source })?;
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else { continue };
+        // Like a shell glob, `*` does not match hidden files.
+        if file_name.starts_with('.') && !name.starts_with('.') {
+            continue;
+        }
+        if glob_match(name.as_bytes(), file_name.as_bytes()) && entry.path().is_file() {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Matches `name` against a pattern with `*` (any run) and `?` (one byte).
+fn glob_match(pattern: &[u8], name: &[u8]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p, n));
+                p += 1;
+            }
+            Some(&c) if c == b'?' || c == name[n] => {
+                p += 1;
+                n += 1;
+            }
+            _ => match star {
+                Some((sp, sn)) => {
+                    p = sp + 1;
+                    n = sn + 1;
+                    star = Some((sp, sn + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
 }
 
 #[cfg(test)]
@@ -1149,5 +1314,88 @@ mod tests {
             Config::from_file(dir.path().join("missing.toml")),
             Err(ConfigError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn glob_matching() {
+        assert!(glob_match(b"*.toml", b"a.toml"));
+        assert!(glob_match(b"*.toml", b".toml"));
+        assert!(!glob_match(b"*.toml", b"a.toml.bak"));
+        assert!(glob_match(b"site-?.toml", b"site-1.toml"));
+        assert!(!glob_match(b"site-?.toml", b"site-12.toml"));
+        assert!(glob_match(b"*", b"anything"));
+        assert!(glob_match(b"a*b*c", b"aXXbYYc"));
+        assert!(!glob_match(b"a*b*c", b"aXXbYY"));
+    }
+
+    #[test]
+    fn includes_route_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let confd = dir.path().join("conf.d");
+        std::fs::create_dir(&confd).unwrap();
+        std::fs::write(
+            dir.path().join("ngirx.toml"),
+            "include = [\"conf.d/*.toml\", \"extra.toml\"]\n[[route]]\nroot = \".\"\n",
+        )
+        .unwrap();
+        std::fs::write(confd.join("b.toml"), "[[route]]\npath = \"/b\"\nroot = \".\"\n").unwrap();
+        std::fs::write(
+            confd.join("a.toml"),
+            "include = [\"nested/x.toml\"]\n[[route]]\npath = \"/a\"\nroot = \".\"\n",
+        )
+        .unwrap();
+        std::fs::write(confd.join("ignored.conf"), "not toml").unwrap();
+        std::fs::write(confd.join(".hidden.toml"), "not toml").unwrap();
+        std::fs::create_dir(confd.join("nested")).unwrap();
+        std::fs::write(confd.join("nested/x.toml"), "[[route]]\npath = \"/x\"\nroot = \".\"\n")
+            .unwrap();
+        std::fs::write(dir.path().join("extra.toml"), "[[route]]\npath = \"/e\"\nroot = \".\"\n")
+            .unwrap();
+
+        let cfg = Config::from_file(dir.path().join("ngirx.toml")).unwrap();
+        let paths: Vec<_> = cfg.routes.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["/", "/a", "/x", "/b", "/e"]);
+        assert!(cfg.routes[0].origin.is_none());
+        assert_eq!(cfg.routes[3].origin, Some((confd.join("b.toml"), 0)));
+    }
+
+    #[test]
+    fn include_errors_name_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("ngirx.toml");
+        let site = dir.path().join("site.toml");
+        std::fs::write(&main, "include = [\"site.toml\"]\n[[route]]\nroot = \".\"\n").unwrap();
+
+        // A broken route points at the included file and its local index.
+        std::fs::write(
+            &site,
+            "[[route]]\npath = \"/ok\"\nroot = \".\"\n[[route]]\npath = \"x\"\nroot = \".\"\n",
+        )
+        .unwrap();
+        let e = Config::from_file(&main).unwrap_err().to_string();
+        assert!(
+            e.contains("site.toml") && e.contains("route #1") && e.contains("must start"),
+            "{e}"
+        );
+
+        // Only routes and includes are allowed in included files.
+        std::fs::write(&site, "[server]\nworkers = 1\n").unwrap();
+        let e = Config::from_file(&main).unwrap_err().to_string();
+        assert!(e.contains("site.toml") && e.contains("server"), "{e}");
+
+        // A file including itself is a cycle.
+        std::fs::write(&site, "include = [\"site.toml\"]\n").unwrap();
+        assert!(Config::from_file(&main).unwrap_err().to_string().contains("cycle"));
+
+        // A missing literal file is an error, an empty glob is not.
+        std::fs::write(&main, "include = [\"missing.toml\"]\n[[route]]\nroot = \".\"\n").unwrap();
+        assert!(matches!(Config::from_file(&main), Err(ConfigError::Io { .. })));
+        std::fs::write(&main, "include = [\"none/../*.nothing\"]\n[[route]]\nroot = \".\"\n")
+            .unwrap();
+        assert!(matches!(Config::from_file(&main), Err(ConfigError::Io { .. })));
+        std::fs::write(&main, "include = [\"*.nothing\"]\n[[route]]\nroot = \".\"\n").unwrap();
+        assert_eq!(Config::from_file(&main).unwrap().routes.len(), 1);
+        std::fs::write(&main, "include = [\"*/a.toml\"]\n[[route]]\nroot = \".\"\n").unwrap();
+        assert!(Config::from_file(&main).unwrap_err().to_string().contains("file name"));
     }
 }

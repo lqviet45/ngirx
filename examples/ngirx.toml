@@ -1,6 +1,10 @@
 # Example NgirX configuration.
 # Run with: cargo run -p ngirx -- --config examples/ngirx.toml
 
+# More [[route]] tables can live in other files, e.g. one per site. Paths are
+# relative to this file; `include` must come before the first [section].
+# include = ["sites/*.toml"]
+
 [server]
 listen = "127.0.0.1:8080"
 # Tokio worker threads. 0 = one per CPU core. On a small VPS, 1 or 2 is plenty.

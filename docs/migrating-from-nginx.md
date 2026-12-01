@@ -14,6 +14,7 @@ everything has an equivalent; see [What is missing](#what-is-missing).
 | `proxy_pass http://app;` | `proxy = "http://app"` |
 | `upstream app { server a; server b; }` | `upstreams = ["http://a", "http://b"]` |
 | `root /var/www;` / `index index.html;` | `root = "/var/www"` / `index = "index.html"` |
+| `include sites-enabled/*;` | `include = ["sites/*.toml"]` (routes only, see [include](configuration.md#splitting-the-config-include)) |
 | `nginx -t` | `ngirx check` |
 | `nginx -s reload` | `systemctl reload ngirx` or `kill -HUP` |
 | `access_log` / `error_log` | stdout, `[log] format = "text"` or `"json"` |

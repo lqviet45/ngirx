@@ -60,7 +60,7 @@ root = "/var/www/example.com"
 - **Prometheus metrics** on a separate listener
 - **Structured access logs** as text or JSON
 - **Strict config**: unknown keys are errors, `ngirx check` validates
-  everything including certificates
+  everything including certificates; split it into files with `include`
 
 Why another proxy? Memory safety on the whole request path (safe Rust on
 [tokio](https://tokio.rs), [hyper](https://hyper.rs) and
