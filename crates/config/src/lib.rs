@@ -549,6 +549,9 @@ pub struct RouteConfig {
     /// The first rule matching the client decides; no match means allowed.
     #[serde(default)]
     pub access: Vec<String>,
+    /// In-memory response cache (proxy routes only).
+    #[serde(default)]
+    pub cache: Option<CacheConfig>,
     /// HTTP Basic authentication for this route.
     #[serde(default)]
     pub basic_auth: Option<BasicAuthConfig>,
@@ -631,6 +634,54 @@ impl RateLimitConfig {
         }
         if self.max_clients == 0 {
             return Err("rate_limit.max_clients must be greater than 0".into());
+        }
+        Ok(())
+    }
+}
+
+/// `[route.cache]`: in-memory cache of upstream responses.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Seconds a response is fresh when the upstream sends no
+    /// `Cache-Control: max-age` / `s-maxage`. Default 60.
+    #[serde(default = "default_cache_ttl")]
+    pub ttl_secs: u64,
+    /// Upper bound on memory for this route's cache, in MiB. Default 16.
+    #[serde(default = "default_cache_size")]
+    pub max_size_mb: u64,
+    /// Larger responses are passed through without being stored, in KiB.
+    /// Default 1024.
+    #[serde(default = "default_cache_entry")]
+    pub max_entry_kb: u64,
+    /// Also cache requests that carry a `Cookie` header. Default `false`:
+    /// apps often personalize pages from a session cookie without marking
+    /// the response private, and caching those would leak them to others.
+    #[serde(default)]
+    pub cache_with_cookies: bool,
+}
+
+fn default_cache_ttl() -> u64 {
+    60
+}
+
+fn default_cache_size() -> u64 {
+    16
+}
+
+fn default_cache_entry() -> u64 {
+    1024
+}
+
+impl CacheConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.ttl_secs == 0 || self.max_size_mb == 0 || self.max_entry_kb == 0 {
+            return Err(
+                "cache: ttl_secs, max_size_mb and max_entry_kb must be greater than 0".into()
+            );
+        }
+        if self.max_entry_kb > self.max_size_mb.saturating_mul(1024) {
+            return Err("cache: max_entry_kb must not exceed max_size_mb".into());
         }
         Ok(())
     }
@@ -880,6 +931,12 @@ impl RouteConfig {
             auth.validate().map_err(err)?;
         }
         AccessRules::parse(&self.access).map_err(err)?;
+        if let Some(cache) = &self.cache {
+            cache.validate().map_err(err)?;
+            if self.proxy.is_none() && self.upstreams.is_none() {
+                return Err(err("`cache` only applies to proxy routes".into()));
+            }
+        }
 
         if let Some(to) = &self.redirect {
             let others = self.proxy.is_some()

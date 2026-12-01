@@ -15,6 +15,7 @@ use std::sync::Arc;
 use ngirx_config::{AccessRules, Config, ConfigError, HealthCheckConfig, RewriteRule, RouteAction};
 
 use crate::auth::BasicAuth;
+use crate::cache::Cache;
 use crate::metrics::{Metrics, RouteMetrics};
 use crate::ratelimit::RateLimiter;
 use crate::upstream::UpstreamPool;
@@ -73,6 +74,8 @@ pub struct Route {
     pub pool: Option<Arc<UpstreamPool>>,
     /// `allow` / `deny` rules, when `access` is set.
     pub access: Option<AccessRules>,
+    /// Response cache, when `[route.cache]` is set.
+    pub cache: Option<Arc<Cache>>,
     /// HTTP Basic authentication, when `[route.basic_auth]` is set.
     pub auth: Option<Arc<BasicAuth>>,
     /// Per-client rate limiter, when `[route.rate_limit]` is set.
@@ -151,6 +154,7 @@ impl Router {
                 action,
                 rewrites,
                 access,
+                cache: rc.cache.as_ref().map(|c| Arc::new(Cache::new(c))),
                 auth,
                 pool,
                 limiter: rc.rate_limit.as_ref().map(|rl| Arc::new(RateLimiter::new(rl))),

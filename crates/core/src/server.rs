@@ -27,6 +27,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::auth::AuthResult;
 use crate::body::{self, Body};
+use crate::cache;
 use crate::compress;
 use crate::metrics::{Listener, Metrics};
 use crate::proxy::{Peer, Proxy, ProxyError};
@@ -773,6 +774,28 @@ async fn handle(
                 RouteAction::Proxy(proxy) => {
                     let pool = route.pool.as_ref().expect("proxy routes always have a pool");
                     let peer = Peer { addr: remote, scheme };
+                    let cache_key = route.cache.as_ref().and_then(|cache| {
+                        let target = match req.uri().query() {
+                            Some(q) => format!("{rewritten}?{q}"),
+                            None => rewritten.clone(),
+                        };
+                        cache.key(&req, scheme.as_str(), &host, &target)
+                    });
+                    if let (Some(cache), Some(key)) = (&route.cache, &cache_key) {
+                        if let Some(hit) = cache.get(key, &method) {
+                            if let Some(m) = &route.metrics {
+                                m.cache(cache::Status::Hit);
+                            }
+                            break 'route hit;
+                        }
+                    }
+                    if let (Some(m), true) = (&route.metrics, route.cache.is_some()) {
+                        m.cache(if cache_key.is_some() {
+                            cache::Status::Miss
+                        } else {
+                            cache::Status::Bypass
+                        });
+                    }
                     // Bodyless safe requests can be replayed on another
                     // upstream when the first one cannot be reached.
                     let replay = (pool.targets().len() > 1
@@ -823,7 +846,18 @@ async fn handle(
                     }
                     drop(pick);
                     match result {
-                        Ok(res) => res,
+                        Ok(res) => match (&route.cache, cache_key) {
+                            (Some(cache), Some(key)) => cache.store(key, &method, res),
+                            (Some(_), None) => {
+                                let mut res = res;
+                                res.headers_mut().insert(
+                                    cache::CACHE_STATUS,
+                                    HeaderValue::from_static("BYPASS"),
+                                );
+                                res
+                            }
+                            _ => res,
+                        },
                         Err(e) => {
                             tracing::warn!(%remote, route = %route_label, upstream = %upstream_label, error = %e, "proxy error");
                             body::status_response(e.status())

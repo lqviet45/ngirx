@@ -19,6 +19,7 @@ everything has an equivalent; see [What is missing](#what-is-missing).
 | `rewrite ^/old/(.*)$ /new/$1;` | `[[route.rewrite]] match = "^/old/(.*)$"`, `to = "/new/$1"` (add `redirect = 301` for `permanent`) |
 | `auth_basic "Admin"; auth_basic_user_file f;` | `[route.basic_auth] realm = "Admin"`, `htpasswd = "f"` (bcrypt hashes only) |
 | `allow 10.0.0.0/8; deny all;` | `access = ["allow 10.0.0.0/8", "deny all"]` |
+| `proxy_cache zone; proxy_cache_valid 200 1m;` | `[route.cache] ttl_secs = 60` (in memory) |
 | `nginx -t` | `ngirx check` |
 | `nginx -s reload` | `systemctl reload ngirx` or `kill -HUP` |
 | `access_log` / `error_log` | stdout, `[log] format = "text"` or `"json"` |
@@ -209,5 +210,5 @@ Not supported yet (some are on the [roadmap](../README.md#roadmap)):
 - Regex locations (`location ~ ...`; use prefix routes plus `[[route.rewrite]]`), `return` with a body or non-redirect status
 - `try_files`, custom error pages, range requests, `ETag` for static files
 - Header manipulation (`add_header`, `proxy_set_header` other than `Host`)
-- Response caching (`proxy_cache`), request body size limits
+- Request body size limits; on-disk caching, cache purging and `proxy_cache_use_stale`
 - TCP/UDP proxying (`stream`), FastCGI / PHP
