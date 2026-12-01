@@ -271,7 +271,9 @@ impl Router {
 ///
 /// Returns `None` (answer `400`) for paths that climb above `/`, that do not
 /// start with `/`, or that contain an encoded `/` or `\` (`%2F`, `%5C`), a
-/// raw `\`, NUL or a malformed escape: upstreams disagree on what those mean.
+/// raw `\`, NUL or a malformed escape, or a segment that is empty, `.` or
+/// `..` before a `;` (`/..;/admin`, `/;x/admin`): upstreams disagree on
+/// what those mean.
 pub fn normalize_path(raw: &str) -> Option<String> {
     let rest = raw.strip_prefix('/')?;
     let mut segments: Vec<String> = Vec::new();
@@ -280,6 +282,13 @@ pub fn normalize_path(raw: &str) -> Option<String> {
     while let Some(part) = parts.next() {
         let last = parts.peek().is_none();
         let seg = decode_unreserved(part)?;
+        // `;params` are ignored by Java servers: `..;` is `..` and `;x` is an
+        // empty segment there. Refuse those instead of guessing.
+        if let Some((name, _)) = seg.split_once(';') {
+            if matches!(name, "" | "." | "..") {
+                return None;
+            }
+        }
         match seg.as_str() {
             "" | "." => trailing = last,
             ".." => {

@@ -520,7 +520,15 @@ async fn path_tricks_do_not_bypass_route_rules() {
         assert_eq!(raw_status(a, p).await, 401, "{p}");
     }
     assert_eq!(raw_status(a, "/a/../hidden").await, 404);
-    for p in ["/../admin", "/admin%2fx", "/a%5c..", "/a%00"] {
+    for p in [
+        "/../admin",
+        "/admin%2fx",
+        "/a%5c..",
+        "/a%00",
+        "/public/..;/admin/x",
+        "/;x/admin/x",
+        "/admin/.;/x",
+    ] {
         assert_eq!(raw_status(a, p).await, 400, "{p}");
     }
 }
