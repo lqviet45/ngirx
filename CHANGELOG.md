@@ -32,6 +32,15 @@ change the config format; such changes are called out below.
   that NgirX does not answer itself are routed normally instead of being
   redirected, so certbot's webroot mode keeps working behind NgirX.
 
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650: stack
+  overflow on deeply nested input, and unchecked `RawValue`). NgirX parses
+  JSON from the ACME server and in JSON logs. `pin-project-lite` 0.2.19
+  replaces a yanked release.
+- `cargo audit` also runs weekly, so advisories published after a merge
+  are caught.
+
 ## [0.4.0] - 2026-12-01
 
 First published release. It contains everything listed under 0.3.0,
